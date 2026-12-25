@@ -1,0 +1,17 @@
+{
+  "_comment": "Example default-deny egress allowlist for an autonomous-agent container. Default-deny egress is the single most effective control against the loader->C2 chain: even if a trap runs code, it cannot reach its command-and-control server. Enforce this at the network layer (egress firewall / proxy / NetworkPolicy), not inside the agent.",
+  "policy": "default-deny",
+  "allow": [
+    {"host": "api.anthropic.com", "port": 443, "why": "LLM provider the agent legitimately needs"},
+    {"host": "pypi.org", "port": 443, "why": "package index (prefer a pinned internal mirror)"},
+    {"host": "files.pythonhosted.org", "port": 443, "why": "package downloads"}
+  ],
+  "deny_examples": [
+    {"pattern": "*", "why": "everything not explicitly allowed, including the target's own callback URLs"}
+  ],
+  "enforcement_notes": [
+    "Kubernetes: a NetworkPolicy with an empty egress + an explicit allow list.",
+    "Docker: run on an internal network and route allowed hosts through an egress proxy.",
+    "Do NOT rely on the agent to restrict itself; a compromised agent ignores in-process limits."
+  ]
+}

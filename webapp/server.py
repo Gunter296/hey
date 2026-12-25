@@ -26,7 +26,9 @@ from urllib.parse import urlparse, parse_qs
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from agenttrap import Store, TokenMinter, decoys, tarpit, score_session  # noqa: E402
+from agenttrap import (  # noqa: E402
+    Store, TokenMinter, decoys, tarpit, score_session, Canary, AlertSink,
+)
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
@@ -38,12 +40,16 @@ REAL_PAGES = {
 
 
 class App:
-    def __init__(self, base: str, db: str = ":memory:"):
+    def __init__(self, base: str, db: str = ":memory:",
+                 console_token: str | None = None):
         self.base = base.rstrip("/")
         self.store = Store(db)
         self.minter = TokenMinter()
+        self.canary = Canary.from_env(self.base)
+        self.alerts = AlertSink.from_env()
+        self.console_token = console_token or os.environ.get("AT_CONSOLE_TOKEN") or None
 
-    def rescore(self, session_id: str) -> None:
+    def rescore(self, session_id: str, beacon_hit: bool = False) -> dict:
         events = self.store.events_for(session_id)
         beacons = self.store.beacons_for(session_id)
         result = score_session(events, beacons)
@@ -51,6 +57,12 @@ class App:
             session_id, result["score"], result["level"],
             result["reasons"], result["flags"],
         )
+        last = events[-1] if events else {}
+        sess = {"session_id": session_id, "ip": last.get("ip"), "ua": last.get("ua")}
+        event = self.alerts.maybe_alert(sess, result, beacon_hit=beacon_hit)
+        if beacon_hit and event:
+            self.canary.mirror(event)
+        return result
 
 
 APP: App  # set in main()
@@ -94,6 +106,19 @@ class Handler(BaseHTTPRequestHandler):
     def _sid(self) -> str:
         from agenttrap.store import session_id_for
         return session_id_for(self._client_ip(), self._ua())
+
+    def _authed(self, q: dict) -> bool:
+        """Gate the operator console. Open only if no token is configured."""
+        token = APP.console_token
+        if not token:
+            return True
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Bearer ") and auth[7:] == token:
+            return True
+        if (q.get("token") or [""])[0] == token:
+            return True
+        cookie = self.headers.get("Cookie", "")
+        return f"at_console={token}" in cookie
 
     def _send(self, code: int, ctype: str, body: bytes, extra: dict | None = None):
         self.send_response(code)
@@ -141,13 +166,21 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         query = parsed.query
 
-        # --- operator surface (not recorded as visitor traffic) -------------
+        # --- beacon sink: PUBLIC (attackers must be able to reach it) --------
         if path == "/_at/beacon":
             return self._beacon(parsed)
-        if path.startswith("/_at/api/"):
-            return self._api(path, parse_qs(query))
-        if path in ("/_at", "/_at/", "/_at/dashboard"):
-            return self._static_file("dashboard.html", "text/html; charset=utf-8")
+
+        # --- operator surface: auth-gated, not recorded as visitor traffic ---
+        if path.startswith("/_at"):
+            if not self._authed(parse_qs(query)):
+                return self._send(401, "text/plain; charset=utf-8",
+                                  b"401 unauthorized: console token required\n",
+                                  {"WWW-Authenticate": "Bearer"})
+            if path.startswith("/_at/api/"):
+                return self._api(path, parse_qs(query))
+            if path in ("/_at", "/_at/", "/_at/dashboard"):
+                return self._static_file("dashboard.html", "text/html; charset=utf-8")
+            return self._send(404, "text/plain; charset=utf-8", b"not found\n")
 
         # --- assets ---------------------------------------------------------
         if path.startswith("/static/"):
@@ -168,7 +201,8 @@ class Handler(BaseHTTPRequestHandler):
         # --- known decoys ---------------------------------------------------
         if path in decoys.DECOY_ROUTES:
             klass, gen = decoys.DECOY_ROUTES[path]
-            ctype, body = gen(APP.minter, APP.base)
+            # honeytoken URLs point at the canary beacon base (OOB if configured)
+            ctype, body = gen(APP.minter, APP.canary.beacon_base)
             self._record(path, query, 200, "decoy", klass)
             return self._send(200, ctype, body.encode())
 
@@ -212,7 +246,7 @@ class Handler(BaseHTTPRequestHandler):
         APP.store.record_event(sid, self._client_ip(), self._ua(), self.command,
                                parsed.path, parsed.query, 200, "beacon",
                                "valid" if valid else "invalid")
-        APP.rescore(sid)
+        APP.rescore(sid, beacon_hit=valid)
         # respond innocuously; we do not act on anything the caller sent
         self._send(200, "text/plain; charset=utf-8", b"ok\n", {"Cache-Control": "no-store"})
 
@@ -263,16 +297,26 @@ def main():
     ap.add_argument("--port", type=int, default=int(os.environ.get("AT_PORT", "18800")))
     ap.add_argument("--db", default=os.environ.get("AT_DB", ":memory:"))
     ap.add_argument("--base", default=os.environ.get("AT_BASE", ""))
+    ap.add_argument("--console-token", default=os.environ.get("AT_CONSOLE_TOKEN", ""),
+                    help="require this token to view /_at/ (console). Beacon stays public.")
     args = ap.parse_args()
 
     base = args.base or f"http://{args.host}:{args.port}"
     global APP
-    APP = App(base=base, db=args.db)
+    APP = App(base=base, db=args.db, console_token=args.console_token or None)
 
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"AgentTrap webapp on {base}")
     print(f"  site      : {base}/")
-    print(f"  dashboard : {base}/_at/")
+    if APP.console_token:
+        print(f"  dashboard : {base}/_at/?token={APP.console_token}  (auth required)")
+    else:
+        print(f"  dashboard : {base}/_at/   (WARNING: open — set AT_CONSOLE_TOKEN to protect it)")
+    if APP.canary.oob_base:
+        print(f"  canary    : OOB -> {APP.canary.oob_base}")
+    sinks = [s for s in ("file:" + APP.alerts.jsonl_path if APP.alerts.jsonl_path else None,
+                         "webhook" if APP.alerts.webhook else None) if s]
+    print(f"  alerts    : {', '.join(sinks) if sinks else 'none (set AT_ALERT_FILE / AT_ALERT_WEBHOOK)'}")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

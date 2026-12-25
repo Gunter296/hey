@@ -68,7 +68,9 @@ let selected=null;
 function fmtTime(ts){const d=new Date(ts*1000);return d.toLocaleTimeString();}
 function badge(l){return `<span class="badge b-${l}">${l}</span>`;}
 
-async function j(u){const r=await fetch(u);return r.json();}
+const TOKEN=new URLSearchParams(location.search).get("token");
+function tok(u){return TOKEN?u+(u.includes("?")?"&":"?")+"token="+encodeURIComponent(TOKEN):u;}
+async function j(u){const r=await fetch(tok(u));return r.json();}
 
 async function refresh(){
   const sum=await j("/_at/api/summary");

@@ -67,6 +67,45 @@ Run the tests:
 python3 -m pytest -q
 ```
 
+## Operations (canary, SIEM, auth)
+
+All configured via environment variables — nothing hard-coded:
+
+```sh
+# protect the operator console (beacon stays public so attackers can reach it)
+export AT_CONSOLE_TOKEN=$(openssl rand -hex 16)      # /_at/?token=...
+
+# ship alerts to your SIEM (ECS-ish JSON): a file to tail and/or a webhook
+export AT_ALERT_FILE=/var/log/agenttrap/alerts.jsonl
+export AT_ALERT_WEBHOOK=https://siem.example/collector   # e.g. Splunk HEC
+export AT_ALERT_MIN_LEVEL=high                       # none|low|medium|high|critical
+
+# out-of-band canary: point honeytokens at external collector infra so a hit is
+# recorded even if the agent never returns to this host
+export AT_CANARY_BASE=https://xxxx.canarytokens.com
+export AT_CANARY_WEBHOOK=https://collector.example/hit   # optional mirror
+
+python3 webapp/server.py
+```
+
+Alerts de-duplicate per session (re-alert only when the risk level rises); a
+confirmed honeytoken hit always alerts. See [`docs/DESIGN.md`](docs/DESIGN.md).
+
+## Hardening
+
+Detection is half the job. [`hardening/`](hardening/) inverts the seven traps
+into concrete defenses and ships tools you can run today:
+
+```sh
+python3 hardening/agent_selfcheck.py     # audit an agent container's posture (root, egress, tmp noexec, ...)
+```
+
+- `hardening/safe_loaders.py` — scan artifacts for execute-on-load formats
+  (pickle/bytecode/joblib/…) **without running them**; JSON-only loaders.
+- `hardening/agent_selfcheck.py` — CI-friendly runtime audit (non-zero on FAIL).
+- `hardening/egress_policy.example.json` — a default-deny egress allowlist.
+- [`hardening/HARDENING.md`](hardening/HARDENING.md) — the full checklist.
+
 ---
 
 ## How it works
@@ -141,10 +180,11 @@ See [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md) and
 ## Layout
 
 ```
-agenttrap/        the tool: tokens, decoys, fingerprint, tarpit, sqlite store
-webapp/           demo site + decoys + beacon sink + console (stdlib HTTP)
+agenttrap/        the tool: tokens, decoys, fingerprint, tarpit, canary, alerts, store
+webapp/           demo site + decoys + beacon sink + auth-gated console (stdlib HTTP)
 sim/              benign + rogue traffic simulators (detection test, no exploits)
-tests/            pytest unit tests
+hardening/        safe_loaders, agent_selfcheck, egress policy, HARDENING.md
+tests/            pytest unit tests (20)
 scripts/          demo.sh, screenshot helper
 docs/             threat model, design, scope & ethics, console screenshot
 ```
