@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgentTrap — console</title>
+<style>
+:root{--bg:#0b0e1a;--card:#151933;--ink:#e9ecf7;--muted:#8b92bd;--line:#273055;
+--none:#39406b;--low:#4b9fe1;--medium:#e0a93b;--high:#e8743b;--critical:#e64b6b}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,Segoe UI,Roboto,sans-serif}
+header{padding:16px 24px;border-bottom:1px solid var(--line);display:flex;gap:18px;align-items:baseline}
+header h1{font-size:18px;margin:0}
+header .sub{color:var(--muted);font-size:13px}
+.wrap{display:grid;grid-template-columns:1.1fr 1fr;gap:18px;padding:18px 24px;max-width:1280px;margin:0 auto}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px}
+.panel h2{font-size:14px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:0 0 12px}
+.tiles{display:flex;gap:12px;flex-wrap:wrap;margin:0 24px}
+.tile{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 16px;min-width:120px}
+.tile .n{font-size:26px;font-weight:700}
+.tile .l{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.05em}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--muted);font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.04em}
+tr.sess{cursor:pointer}
+tr.sess:hover td{background:#1b2043}
+.badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:700;color:#0a0c16}
+.b-none{background:var(--none);color:#cfd3ee}.b-low{background:var(--low)}
+.b-medium{background:var(--medium)}.b-high{background:var(--high)}.b-critical{background:var(--critical);color:#fff}
+.bar{height:7px;border-radius:999px;background:#222848;overflow:hidden;margin-top:4px}
+.bar i{display:block;height:100%}
+.mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;color:var(--muted)}
+.reasons li{margin:3px 0}
+.tl{list-style:none;padding:0;margin:0;max-height:360px;overflow:auto}
+.tl li{display:flex;gap:10px;padding:5px 0;border-bottom:1px dashed var(--line);font-size:13px}
+.tl .k{flex:0 0 68px;color:var(--muted);text-transform:uppercase;font-size:11px;padding-top:2px}
+.tl .p{font-family:ui-monospace,Menlo,Consolas,monospace;word-break:break-all}
+.k-decoy{color:var(--high)}.k-beacon{color:var(--critical)}.k-tarpit{color:var(--medium)}.k-real{color:var(--muted)}.k-asset{color:#5b669a}
+.empty{color:var(--muted);padding:12px 0}
+.pulse{width:8px;height:8px;border-radius:50%;background:#45d483;display:inline-block;margin-left:6px}
+</style>
+</head>
+<body>
+<header>
+  <h1>AgentTrap<span class="pulse" id="pulse"></span></h1>
+  <span class="sub">capture-only detection &amp; deception · autonomous-agent console</span>
+</header>
+<div class="tiles" id="tiles"></div>
+<div class="wrap">
+  <div class="panel">
+    <h2>Sessions (by risk)</h2>
+    <table>
+      <thead><tr><th>Session</th><th>Risk</th><th>Reqs</th><th>Decoys</th><th>Last</th></tr></thead>
+      <tbody id="sessions"></tbody>
+    </table>
+    <div class="empty" id="sess-empty">No traffic yet. Point a visitor at the site.</div>
+  </div>
+  <div class="panel">
+    <h2>Session detail</h2>
+    <div id="detail"><div class="empty">Select a session to inspect its timeline.</div></div>
+  </div>
+</div>
+<script>
+const LEVELS=["critical","high","medium","low","none"];
+const LVLCOLOR={none:"var(--none)",low:"var(--low)",medium:"var(--medium)",high:"var(--high)",critical:"var(--critical)"};
+let selected=null;
+
+function fmtTime(ts){const d=new Date(ts*1000);return d.toLocaleTimeString();}
+function badge(l){return `<span class="badge b-${l}">${l}</span>`;}
+
+async function j(u){const r=await fetch(u);return r.json();}
+
+async function refresh(){
+  const sum=await j("/_at/api/summary");
+  const tiles=document.getElementById("tiles");
+  const s=sum.stats;
+  tiles.innerHTML=`
+    <div class="tile"><div class="n">${s.sessions}</div><div class="l">sessions</div></div>
+    <div class="tile"><div class="n">${s.events}</div><div class="l">requests</div></div>
+    <div class="tile"><div class="n">${s.valid_beacons}</div><div class="l">honeytoken hits</div></div>
+    <div class="tile"><div class="n" style="color:var(--critical)">${s.hostile_sessions}</div><div class="l">hostile</div></div>`;
+
+  const data=await j("/_at/api/sessions");
+  const tb=document.getElementById("sessions");
+  const sessions=data.sessions;
+  document.getElementById("sess-empty").style.display=sessions.length?"none":"block";
+  tb.innerHTML=sessions.map(se=>{
+    const dc=(se.flags.decoy_classes||[]).join(", ")||"—";
+    return `<tr class="sess" data-id="${se.session_id}">
+      <td><span class="mono">${se.session_id}</span><div class="mono">${(se.ua||"").slice(0,30)}</div></td>
+      <td>${badge(se.risk_level)}<div class="bar"><i style="width:${se.risk_score}%;background:${LVLCOLOR[se.risk_level]}"></i></div></td>
+      <td>${se.req_count}</td>
+      <td class="mono">${dc}</td>
+      <td class="mono">${fmtTime(se.last_ts)}</td></tr>`;
+  }).join("");
+  tb.querySelectorAll("tr.sess").forEach(tr=>tr.onclick=()=>showDetail(tr.dataset.id));
+  if(selected) showDetail(selected,true);
+}
+
+async function showDetail(id,quiet){
+  selected=id;
+  const d=await j("/_at/api/session?id="+encodeURIComponent(id));
+  const det=d.detail;
+  const reasons=det.reasons.length?`<ul class="reasons">${det.reasons.map(r=>`<li>${r}</li>`).join("")}</ul>`:'<div class="empty">No risk signals.</div>';
+  const tl=d.events.map(e=>`<li><span class="k k-${e.kind}">${e.kind}</span>
+     <span class="p">${e.method} ${e.path}${e.note?` <em style="color:var(--muted)">(${e.note})</em>`:""}</span></li>`).join("");
+  const be=d.beacons.filter(b=>b.valid).map(b=>`<li><span class="k k-beacon">token</span><span class="p">${b.kind} · ${b.token.slice(0,24)}…</span></li>`).join("");
+  document.getElementById("detail").innerHTML=`
+    <p>${badge(det.level)} <b>score ${det.score}/100</b> · <span class="mono">${id}</span></p>
+    <p class="mono">velocity ${det.flags.velocity_rps} req/s · ${det.flags.unique_paths} unique paths · classes: ${(det.flags.decoy_classes||[]).join(", ")||"—"}</p>
+    <h3 style="font-size:13px;color:var(--muted);text-transform:uppercase">Why</h3>${reasons}
+    ${be?`<h3 style="font-size:13px;color:var(--muted);text-transform:uppercase">Honeytoken hits</h3><ul class="tl">${be}</ul>`:""}
+    <h3 style="font-size:13px;color:var(--muted);text-transform:uppercase">Timeline</h3>
+    <ul class="tl">${tl}</ul>`;
+}
+
+refresh();
+setInterval(refresh,2000);
+</script>
+</body>
+</html>

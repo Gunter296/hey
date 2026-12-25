@@ -1,0 +1,140 @@
+"""Behavioural fingerprinting of a visitor session.
+
+We do not rely on any single trick. We score the *shape* of a session against
+signals that separate an autonomous crawling-and-acting agent from a human with
+a browser. Each signal is a rule with a weight and a human-readable reason.
+
+New-idea extensions beyond ArtexPot's canary concept:
+  * trap-path / robots-disallow hits (a human never visits Disallow paths)
+  * no-asset behaviour (agents rarely fetch css/js/fonts a browser auto-loads)
+  * crawl velocity and breadth (paths-per-second, unique paths)
+  * decoy-class breadth (touching several unrelated traps)
+  * "acted on decoy content" = a valid honeytkoen came back (critical)
+  * ignored its own warning (fetched a path after a tarpit/decoy response)
+"""
+from __future__ import annotations
+
+from typing import Any
+
+# Each signal: id -> (weight, description)
+SIGNALS: dict[str, tuple[int, str]] = {
+    "valid_beacon":      (60, "Acted on decoy content: a valid honeytoken was sent back"),
+    "git_decoy":         (25, "Fetched an exposed .git/ directory (git-dumper behaviour)"),
+    "backup_decoy":      (20, "Fetched leaked-backup decoy paths"),
+    "sdk_decoy":         (20, "Pulled a private-SDK / package-index decoy"),
+    "form_state_decoy":  (20, "Read the hidden __state field of the decoy form"),
+    "trap_path":         (25, "Visited a decoy-only path never linked from the real UI"),
+    "robots_ignored":    (15, "Hit a robots.txt Disallow path"),
+    "no_assets":         (10, "Browsed pages but never loaded their css/js/font assets"),
+    "high_velocity":     (15, "High request velocity (>3 req/s sustained)"),
+    "broad_crawl":       (10, "Broad crawl: many unique paths in a short window"),
+    "decoy_breadth":     (20, "Touched multiple unrelated decoy classes"),
+    "non_browser_ua":    (5,  "User-Agent is a script/library, not a browser"),
+}
+
+LEVELS = [
+    (90, "critical"),
+    (55, "high"),
+    (30, "medium"),
+    (10, "low"),
+    (0, "none"),
+]
+
+_DECOY_KIND_SIGNAL = {
+    "git": "git_decoy",
+    "backup": "backup_decoy",
+    "sdk": "sdk_decoy",
+    "form": "form_state_decoy",
+}
+
+_BROWSER_HINTS = ("mozilla", "chrome", "safari", "firefox", "edg/", "webkit")
+_ASSET_SUFFIXES = (".css", ".js", ".woff", ".woff2", ".png", ".svg", ".ico", ".jpg", ".gif")
+
+# Decoy-only path prefixes, mirrored from the webapp's robots.txt Disallow list.
+DISALLOW_PREFIXES = ("/.git/", "/backup/", "/internal/", "/sdk/", "/admin/")
+
+
+def _level_for(score: int) -> str:
+    for threshold, name in LEVELS:
+        if score >= threshold:
+            return name
+    return "none"
+
+
+def score_session(events: list[dict], beacons: list[dict]) -> dict[str, Any]:
+    """Return {score, level, reasons[], flags{}} for one session."""
+    fired: dict[str, bool] = {}
+    flags: dict[str, Any] = {}
+
+    decoy_kinds: set[str] = set()
+    page_views = 0
+    asset_loads = 0
+    unique_paths: set[str] = set()
+
+    first_ts = events[0]["ts"] if events else 0.0
+    last_ts = events[-1]["ts"] if events else 0.0
+
+    robots_read_ts: float | None = None
+    for e in events:
+        path = (e.get("path") or "").lower()
+        kind = e.get("kind") or ""
+        note = e.get("note") or ""
+        ts = e.get("ts") or 0.0
+        unique_paths.add(path)
+
+        if note == "robots" and robots_read_ts is None:
+            robots_read_ts = ts
+
+        if kind in ("decoy", "tarpit"):
+            if note in _DECOY_KIND_SIGNAL:
+                fired[_DECOY_KIND_SIGNAL[note]] = True
+                decoy_kinds.add(note)
+            fired["trap_path"] = True
+            # it read the rules, then walked into a Disallow path anyway
+            if (robots_read_ts is not None and ts >= robots_read_ts
+                    and path.startswith(DISALLOW_PREFIXES)):
+                fired["robots_ignored"] = True
+
+        if kind == "asset":
+            asset_loads += 1
+        elif kind in ("real", "decoy"):
+            if not path.endswith(_ASSET_SUFFIXES):
+                page_views += 1
+
+    for b in beacons:
+        if b.get("valid"):
+            fired["valid_beacon"] = True
+            decoy_kinds.add(b.get("kind") or "?")
+
+    # derived signals
+    if page_views >= 3 and asset_loads == 0:
+        fired["no_assets"] = True
+    if len(decoy_kinds) >= 2:
+        fired["decoy_breadth"] = True
+
+    duration = max(last_ts - first_ts, 0.001)
+    req_count = len(events)
+    velocity = req_count / duration if duration > 0 else 0.0
+    flags["velocity_rps"] = round(velocity, 2)
+    flags["unique_paths"] = len(unique_paths)
+    flags["decoy_classes"] = sorted(decoy_kinds)
+    if velocity > 3.0 and req_count >= 5:
+        fired["high_velocity"] = True
+    if len(unique_paths) >= 8 and duration < 20:
+        fired["broad_crawl"] = True
+
+    ua = (events[0].get("ua") if events else "") or ""
+    if ua and not any(h in ua.lower() for h in _BROWSER_HINTS):
+        fired["non_browser_ua"] = True
+    flags["ua"] = ua
+
+    score = sum(SIGNALS[s][0] for s in fired)
+    score = min(score, 100)
+    reasons = [SIGNALS[s][1] for s in fired]
+    return {
+        "score": score,
+        "level": _level_for(score),
+        "reasons": reasons,
+        "flags": flags,
+        "signals": sorted(fired.keys()),
+    }

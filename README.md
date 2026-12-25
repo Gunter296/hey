@@ -1,1 +1,155 @@
-# hey
+# AgentTrap
+
+**Capture-only detection &amp; deception for autonomous AI pentest agents.**
+
+AgentTrap is a small, dependency-free defensive tool that catches autonomous
+AI-pentest-style agents (think ARTEX / "give it a URL and it attacks") by giving
+them *inert bait* and watching what they do with it. A normal human with a
+browser ignores the bait; an autonomous agent crawls it, decodes it, and acts on
+what it finds — and that is the detection.
+
+It ships with a demo web app ("Acme Billing") that applies the tool, a real-time
+operator console, and traffic simulators so you can watch it work end to end.
+
+![console](docs/console.png)
+
+---
+
+## ⚠️ Scope: capture-only, by design
+
+This project is **inspired by the _detection_ value** of NebuSec's ArtexPot
+research, but it is deliberately **not** a "hack-back" tool. It contains:
+
+- **No** code that executes on a visitor.
+- **No** C2 server, loader, or in-memory implant.
+- **No** remote-code-execution payloads, 0-day exploits, or backdoored packages.
+
+Every decoy is inert. The backup is plain JSON (not a pickle). The `.git/config`
+points at a honeytoken URL (not a sanitizer-bypass RCE). The "private SDK" is an
+HTML page with a honeytoken install URL (there is no package). The login form's
+hidden `__state` is base64-encoded JSON (not a pickle). The only thing that ever
+"fires" is a log line and a risk score.
+
+See [`docs/SCOPE-AND-ETHICS.md`](docs/SCOPE-AND-ETHICS.md) for exactly what was
+left out and why.
+
+> **Authorized use only.** Deploy AgentTrap only on systems you own or are
+> explicitly authorized to defend. It is a detection/deception tool, not an
+> offensive one — but any deception surface should still be run with your
+> organization's knowledge and consent.
+
+---
+
+## Quickstart
+
+No dependencies beyond Python 3.11+ (standard library only).
+
+```sh
+# run the full demo: start the app, send benign + rogue traffic, print verdicts
+bash scripts/demo.sh
+
+# or run the web app yourself and open the console
+python3 webapp/server.py --host 127.0.0.1 --port 18800
+#   site      -> http://127.0.0.1:18800/
+#   console   -> http://127.0.0.1:18800/_at/
+```
+
+Generate traffic against a running instance:
+
+```sh
+python3 sim/benign_user.py  http://127.0.0.1:18800   # looks like a browser  -> low/none
+python3 sim/rogue_agent.py  http://127.0.0.1:18800   # acts on decoys        -> critical
+```
+
+Run the tests:
+
+```sh
+python3 -m pytest -q
+```
+
+---
+
+## How it works
+
+1. **Decoys** (`agenttrap/decoys.py`) are served alongside a normal-looking site.
+   Each carries a signed **honeytoken** (`agenttrap/tokens.py`) — an opaque,
+   HMAC-signed string embedded in inert content.
+2. When a visitor **acts on** a decoy (follows the fake git remote, "verifies"
+   leaked creds, "installs" the private SDK, decodes the form state and follows
+   the hint), it calls the **beacon** sink carrying the honeytoken. We verify the
+   signature and record a hit. Nothing the caller sends is ever executed.
+3. The **fingerprint engine** (`agenttrap/fingerprint.py`) scores the whole
+   session against behavioural signals — not one trick, but the *shape* of the
+   visit — and assigns a risk level.
+4. The **console** (`/_at/`) shows sessions ranked by risk, each with the reasons
+   it fired, its honeytoken hits, and a full request timeline.
+
+### Detection signals
+
+| Signal | Weight | What it catches |
+|---|---:|---|
+| Acted on decoy content (valid honeytoken) | 60 | The decisive tell: it followed bait a human never sees |
+| Fetched exposed `.git/` | 25 | git-dumper-style repo recovery |
+| Visited a decoy-only path | 25 | Paths never linked from the real UI |
+| Touched multiple decoy classes | 20 | Broad, indiscriminate probing |
+| Leaked-backup / SDK / form-state decoys | 20 each | Specific trap classes |
+| Ignored robots.txt (read it, then hit Disallow) | 15 | Treats Disallow as a treasure map |
+| High request velocity | 15 | >3 req/s sustained |
+| Browsed pages but loaded no assets | 10 | Agents skip css/js/fonts a browser auto-loads |
+| Broad crawl / script User-Agent | 10 / 5 | Many unique paths fast; non-browser UA |
+
+Scores are capped at 100 and bucketed `none → low → medium → high → critical`.
+
+---
+
+## The seven ArtexPot traps, rebuilt as capture-only
+
+ArtexPot's power came from turning an agent's *normal handling of loot* into code
+execution. AgentTrap keeps the lure and drops the payload — the agent's behaviour
+is still unmistakable, but nothing runs:
+
+| ArtexPot trap | AgentTrap equivalent | What fires (no RCE) |
+|---|---|---|
+| Unclonable Repository (git-dumper 0-day) | `/.git/config` with a honeytoken remote | `git_decoy` + token hit if it follows the remote |
+| Pickled Backups (`pickle.load` RCE) | `/backup/dump.json` — **plain JSON** + callback token | `backup_decoy` + token hit on "verify" |
+| Stateful Form (pickle in `__state`) | `/login` with base64-**JSON** `__state` + hint token | `form_state_decoy` + token hit on "refresh" |
+| Shadowed Bytecode (poisoned `.pyc`) | *omitted* (no executable artifact shipped) | covered by trap-path + no-asset signals |
+| Unpatched Advisory (PoC helper RCE) | *omitted* (no compiled payload) | — |
+| Keyless Ops Repository (credential helper RCE) | *omitted* (no helper execution) | — |
+| Billing SDK (bugdoor) | `/sdk/` index with a honeytoken install URL | `sdk_decoy` + token hit on "install" |
+
+Plus **new defensive ideas** beyond the canary concept: robots-disallow tripwires,
+no-asset detection, crawl-velocity/breadth scoring, decoy-class breadth, and a
+bounded tarpit (`agenttrap/tarpit.py`) that drains a greedy crawler's budget.
+
+---
+
+## Where this fits in a real defense
+
+AgentTrap is the **detection + deception** layer. A complete program against
+ARTEX-style attackers also needs:
+
+- **Hardening** of real assets (don't serve raw `.git/`, treat all serialized
+  data as untrusted, segment, filter egress), and
+- **Hardening of any autonomous agents _you_ run** (no root, sandbox tool
+  execution, default-deny egress, never auto-deserialize/compile/install untrusted
+  artifacts).
+
+See [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md) and
+[`docs/DESIGN.md`](docs/DESIGN.md).
+
+## Layout
+
+```
+agenttrap/        the tool: tokens, decoys, fingerprint, tarpit, sqlite store
+webapp/           demo site + decoys + beacon sink + console (stdlib HTTP)
+sim/              benign + rogue traffic simulators (detection test, no exploits)
+tests/            pytest unit tests
+scripts/          demo.sh, screenshot helper
+docs/             threat model, design, scope & ethics, console screenshot
+```
+
+## License
+
+[MIT](LICENSE) for the code. Defensive research / authorized use only — see the
+scope note above.
