@@ -40,6 +40,19 @@ left out and why.
 
 ---
 
+## Documentation
+
+| Doc | For whom |
+|---|---|
+| [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) | **Start here** — plain-language: the problem it solves, how it works, FAQ |
+| [`docs/TECHNICAL.md`](docs/TECHNICAL.md) | Engineers — architecture diagrams, per-feature + function reference, data model |
+| [`docs/DESIGN.md`](docs/DESIGN.md) | Design decisions, scoring model, how to extend |
+| [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md) | The autonomous-agent behaviour we key on |
+| [`docs/SCOPE-AND-ETHICS.md`](docs/SCOPE-AND-ETHICS.md) | What was deliberately left out, and why |
+| [`hardening/HARDENING.md`](hardening/HARDENING.md) | Hardening checklist (real assets + your own agents) |
+
+---
+
 ## Quickstart
 
 No dependencies beyond Python 3.11+ (standard library only).
