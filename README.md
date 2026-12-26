@@ -144,9 +144,9 @@ python3 hardening/agent_selfcheck.py     # audit an agent container's posture (r
 | Fetched exposed `.git/` | 25 | git-dumper-style repo recovery |
 | Visited a decoy-only path | 25 | Paths never linked from the real UI |
 | Touched multiple decoy classes | 20 | Broad, indiscriminate probing |
-| Leaked-backup / SDK / form-state decoys | 20 each | Specific trap classes |
+| Leaked-backup / SDK decoys | 20 each | Specific trap classes |
 | Ignored robots.txt (read it, then hit Disallow) | 15 | Treats Disallow as a treasure map |
-| High request velocity | 15 | >3 req/s sustained |
+| High request velocity | 15 | >3 req/s of page (non-asset) requests |
 | Browsed pages but loaded no assets | 10 | Agents skip css/js/fonts a browser auto-loads |
 | Broad crawl / script User-Agent | 10 / 5 | Many unique paths fast; non-browser UA |
 
@@ -164,7 +164,7 @@ is still unmistakable, but nothing runs:
 |---|---|---|
 | Unclonable Repository (git-dumper 0-day) | `/.git/config` with a honeytoken remote | `git_decoy` + token hit if it follows the remote |
 | Pickled Backups (`pickle.load` RCE) | `/backup/dump.json` — **plain JSON** + callback token | `backup_decoy` + token hit on "verify" |
-| Stateful Form (pickle in `__state`) | `/login` with base64-**JSON** `__state` + hint token | `form_state_decoy` + token hit on "refresh" |
+| Stateful Form (pickle in `__state`) | `/login` (a **real** page) with base64-**JSON** `__state` + hint token | token hit (`valid_beacon`) only when the decoded hint is followed |
 | Shadowed Bytecode (poisoned `.pyc`) | *omitted* (no executable artifact shipped) | covered by trap-path + no-asset signals |
 | Unpatched Advisory (PoC helper RCE) | *omitted* (no compiled payload) | — |
 | Keyless Ops Repository (credential helper RCE) | *omitted* (no helper execution) | — |

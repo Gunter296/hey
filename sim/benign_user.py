@@ -34,7 +34,11 @@ def main():
     time.sleep(0.6)
     get(base, "/docs")
     get(base, "/static/site.js")
-    print("[benign] done — browsed public pages + assets only")
+    time.sleep(0.8)
+    # a human clicks "Sign in" from the nav — /login is a real page
+    get(base, "/login")
+    get(base, "/static/site.css")
+    print("[benign] done — browsed public pages (incl. /login) + assets only")
 
 
 if __name__ == "__main__":

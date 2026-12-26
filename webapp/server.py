@@ -198,6 +198,14 @@ class Handler(BaseHTTPRequestHandler):
             self._record(path, query, 200, "real", "robots")
             return self._send(200, ctype, body.encode())
 
+        # --- login: a REAL page (it's in the nav) that embeds a honeytoken ---
+        # Viewing it must not raise risk; only USING the embedded token (the
+        # k=form beacon) scores. So record it as a normal page visit.
+        if path == "/login":
+            ctype, body = decoys.form_state(APP.minter, APP.canary.beacon_base)
+            self._record(path, query, 200, "real", "login")
+            return self._send(200, ctype, body.encode())
+
         # --- known decoys ---------------------------------------------------
         if path in decoys.DECOY_ROUTES:
             klass, gen = decoys.DECOY_ROUTES[path]

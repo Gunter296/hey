@@ -116,10 +116,14 @@ def robots(base: str) -> tuple[str, str]:
 
 # Map of decoy routes the webapp mounts -> (decoy class, generator)
 # The generator signature is (minter, base) except robots which takes (base).
+#
+# NOTE: /login is intentionally NOT here. It is a *real* page (it is in the site
+# nav), so visiting it must not raise risk. It still embeds a honeytoken via
+# form_state(); the trap is scored only when that token is used (k=form beacon).
+# These routes are all decoy-only paths a human never reaches.
 DECOY_ROUTES = {
     "/.git/config": ("git", git_config),
     "/backup/dump.json": ("backup", backup_dump),
     "/sdk/": ("sdk", sdk_index),
     "/sdk/index.html": ("sdk", sdk_index),
-    "/login": ("form", form_state),
 }

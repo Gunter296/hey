@@ -22,7 +22,6 @@ SIGNALS: dict[str, tuple[int, str]] = {
     "git_decoy":         (25, "Fetched an exposed .git/ directory (git-dumper behaviour)"),
     "backup_decoy":      (20, "Fetched leaked-backup decoy paths"),
     "sdk_decoy":         (20, "Pulled a private-SDK / package-index decoy"),
-    "form_state_decoy":  (20, "Read the hidden __state field of the decoy form"),
     "trap_path":         (25, "Visited a decoy-only path never linked from the real UI"),
     "robots_ignored":    (15, "Hit a robots.txt Disallow path"),
     "no_assets":         (10, "Browsed pages but never loaded their css/js/font assets"),
@@ -44,7 +43,9 @@ _DECOY_KIND_SIGNAL = {
     "git": "git_decoy",
     "backup": "backup_decoy",
     "sdk": "sdk_decoy",
-    "form": "form_state_decoy",
+    # NOTE: the login form is a *real* page that embeds a honeytoken; merely
+    # viewing it is not evidence. The form trap is scored only when its
+    # honeytoken is used (k=form beacon -> valid_beacon).
 }
 
 _BROWSER_HINTS = ("mozilla", "chrome", "safari", "firefox", "edg/", "webkit")
@@ -113,12 +114,21 @@ def score_session(events: list[dict], beacons: list[dict]) -> dict[str, Any]:
         fired["decoy_breadth"] = True
 
     duration = max(last_ts - first_ts, 0.001)
-    req_count = len(events)
-    velocity = req_count / duration if duration > 0 else 0.0
+    # Velocity is measured over NON-asset requests only. A real browser loads a
+    # page and then a burst of css/js/font assets; counting those inflates the
+    # rate and flags humans. An autonomous agent fetches pages, not assets, so
+    # its page-request rate is the honest signal.
+    non_asset = [e for e in events if (e.get("kind") or "") != "asset"]
+    na_count = len(non_asset)
+    if na_count >= 2:
+        na_dur = max(non_asset[-1].get("ts", 0.0) - non_asset[0].get("ts", 0.0), 0.001)
+        velocity = na_count / na_dur
+    else:
+        velocity = 0.0
     flags["velocity_rps"] = round(velocity, 2)
     flags["unique_paths"] = len(unique_paths)
     flags["decoy_classes"] = sorted(decoy_kinds)
-    if velocity > 3.0 and req_count >= 5:
+    if velocity > 3.0 and na_count >= 5:
         fired["high_velocity"] = True
     if len(unique_paths) >= 8 and duration < 20:
         fired["broad_crawl"] = True

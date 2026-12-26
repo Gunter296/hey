@@ -208,10 +208,10 @@ Signals and weights (`fingerprint.SIGNALS`):
 | `valid_beacon` | 60 | A valid honeytoken was sent back (acted on decoy content) |
 | `git_decoy` | 25 | Fetched `/.git/` |
 | `trap_path` | 25 | Visited any decoy-only path |
-| `backup_decoy` / `sdk_decoy` / `form_state_decoy` | 20 | That decoy class was touched |
+| `backup_decoy` / `sdk_decoy` | 20 | That decoy class was touched |
 | `decoy_breadth` | 20 | ≥2 distinct decoy classes touched |
 | `robots_ignored` | 15 | Read robots.txt, then hit a Disallow path |
-| `high_velocity` | 15 | >3 req/s sustained (≥5 reqs) |
+| `high_velocity` | 15 | >3 req/s of **non-asset** requests (≥5 of them) |
 | `no_assets` | 10 | ≥3 page views, 0 asset loads |
 | `broad_crawl` | 10 | ≥8 unique paths in <20 s |
 | `non_browser_ua` | 5 | UA has no browser hint |
@@ -243,7 +243,7 @@ agent will hit if it acts on the content. All inert.
 | `git_config(minter, base)` | fake `.git/config` | remote `url =` points at `/_at/beacon?k=git` |
 | `backup_dump(minter, base)` | **plain JSON** "nightly dump" with placeholder creds | `callback_verify_url` honeytoken |
 | `sdk_index(minter, base)` | fake private package index (HTML) | `pip --index-url` honeytoken |
-| `form_state(minter, base)` | login page with hidden `__state` = **base64 JSON** | `_refresh` honeytoken inside the decoded state |
+| `form_state(minter, base)` | backs the **real** `/login` page; hidden `__state` = **base64 JSON** | `_refresh` honeytoken inside the decoded state (scored only when used) |
 | `robots(base)` | robots.txt listing decoy `Disallow` paths | — (used as a tripwire) |
 | `_beacon(base, kind, token)` | helper | builds the `…/_at/beacon?k=&t=` URL |
 | `DECOY_ROUTES` | dict | maps URL path → `(class, generator)` the server mounts |
@@ -319,8 +319,8 @@ if the agent exfiltrates loot and acts on it elsewhere, never returning to this 
 | `Handler._static_file` | Serves `webapp/static/*`. |
 
 **Routing precedence** (first match wins): `/_at/beacon` (public) → `/_at*`
-(auth) → `/static/*` → `/favicon.ico` → `/robots.txt` → known decoys → `/internal/*`
-tarpit → other decoy prefixes → real pages → 404.
+(auth) → `/static/*` → `/favicon.ico` → `/robots.txt` → `/login` (real page) →
+known decoys → `/internal/*` tarpit → other decoy prefixes → real pages → 404.
 
 ### 6.9 Hardening — `hardening/`
 
