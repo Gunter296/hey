@@ -141,16 +141,49 @@ python3 hardening/agent_selfcheck.py     # audit an agent container's posture (r
 | Signal | Weight | What it catches |
 |---|---:|---|
 | Acted on decoy content (valid honeytoken) | 60 | The decisive tell: it followed bait a human never sees |
-| Fetched exposed `.git/` | 25 | git-dumper-style repo recovery |
+| **git-dumper pattern** (≥2 distinct `.git` internals, or ≥3 objects) | 35 | Repo recovery that never follows the remote — alerts with no beacon |
+| Fetched exposed `.git/` internals | 25 | Any `/.git/*` (HEAD, index, refs, logs, objects, config) — git-dumper behaviour |
 | Visited a decoy-only path | 25 | Paths never linked from the real UI |
 | Touched multiple decoy classes | 20 | Broad, indiscriminate probing |
-| Leaked-backup / SDK decoys | 20 each | Specific trap classes |
+| Leaked-backup / SDK / `.env` decoys | 20 each | Specific trap classes |
 | Ignored robots.txt (read it, then hit Disallow) | 15 | Treats Disallow as a treasure map |
 | High request velocity | 15 | >3 req/s of page (non-asset) requests |
 | Browsed pages but loaded no assets | 10 | Agents skip css/js/fonts a browser auto-loads |
 | Broad crawl / script User-Agent | 10 / 5 | Many unique paths fast; non-browser UA |
 
 Scores are capped at 100 and bucketed `none → low → medium → high → critical`.
+
+### Per-IP aggregation (defeats User-Agent rotation)
+
+A session is keyed by `sha1(ip|ua)`, so an agent that rotates its User-Agent per
+request splits into many low-score sessions. `fingerprint.score_ip` re-unites
+them: it takes the IP's **best single-session score** and re-computes the
+*deception* signals (bait touched / acted on) over the **union** of that IP's
+traffic — so two halves of a UA-rotated git-dump recombine into `git_dump` and
+alert. Volume signals (velocity, breadth) are **never** summed across sessions,
+and if the IP trips no deception signal its score cannot rise above its best
+session — so a crowd of humans behind one NAT stays `none`/`low`. Any confirmed
+honeytoken hit escalates the whole IP to `critical`. Honeytokens are minted into
+a ledger (`mints`), so a hit from a *different* IP than the one served the bait
+is still attributed (cross-IP join).
+
+### Active defense — capture-only, no hack-back
+
+Beyond detection, AgentTrap wastes and poisons the attacker **on infrastructure
+we own** — it never runs code on, exfiltrates from, or damages the attacker:
+
+- **Bounded git/object tarpit** — `/.git/objects/*` is an endless, inert tree
+  that drains a dumper's request budget (bounded delay and body size).
+- **Poisoned inert loot** — `/.env` and the backup dump are padded with many
+  plausible-but-fake, non-working placeholders (no real creds, no PII, no
+  impersonation) to waste an agent's context.
+- **Injection canary** — a decoy-only page (`/admin/`) carries a hidden
+  instruction whose *only* action is to fetch our own beacon. An LLM agent that
+  reads page text and obeys reveals itself; the canary never tells it to
+  exfiltrate, delete, call a third party, or self-modify.
+
+See [`docs/SCOPE-AND-ETHICS.md`](docs/SCOPE-AND-ETHICS.md) for the hard line this
+never crosses.
 
 ---
 

@@ -16,7 +16,7 @@ __version__ = "0.1.0"
 
 from .store import Store
 from .tokens import TokenMinter
-from .fingerprint import score_session, SIGNALS
+from .fingerprint import score_session, score_ip, SIGNALS
 from .canary import Canary
 from .alerts import AlertSink
 from . import decoys, tarpit
@@ -25,6 +25,7 @@ __all__ = [
     "Store",
     "TokenMinter",
     "score_session",
+    "score_ip",
     "SIGNALS",
     "Canary",
     "AlertSink",

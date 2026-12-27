@@ -19,9 +19,11 @@ from typing import Any
 # Each signal: id -> (weight, description)
 SIGNALS: dict[str, tuple[int, str]] = {
     "valid_beacon":      (60, "Acted on decoy content: a valid honeytoken was sent back"),
-    "git_decoy":         (25, "Fetched an exposed .git/ directory (git-dumper behaviour)"),
+    "git_decoy":         (25, "Fetched exposed .git/ internals (git-dumper behaviour)"),
+    "git_dump":          (35, "git-dumper pattern: multiple distinct .git internals fetched"),
     "backup_decoy":      (20, "Fetched leaked-backup decoy paths"),
     "sdk_decoy":         (20, "Pulled a private-SDK / package-index decoy"),
+    "env_decoy":         (20, "Fetched a leaked .env / secrets decoy"),
     "trap_path":         (25, "Visited a decoy-only path never linked from the real UI"),
     "robots_ignored":    (15, "Hit a robots.txt Disallow path"),
     "no_assets":         (10, "Browsed pages but never loaded their css/js/font assets"),
@@ -43,16 +45,50 @@ _DECOY_KIND_SIGNAL = {
     "git": "git_decoy",
     "backup": "backup_decoy",
     "sdk": "sdk_decoy",
+    "env": "env_decoy",
     # NOTE: the login form is a *real* page that embeds a honeytoken; merely
     # viewing it is not evidence. The form trap is scored only when its
-    # honeytoken is used (k=form beacon -> valid_beacon).
+    # honeytoken is used (k=form beacon -> valid_beacon). Likewise the injection
+    # canary (k=inject) is scored only when its honeytoken is beaconed back.
 }
+
+# Signals a *human with a browser* never trips: touching decoy-only bait or
+# acting on it. These are the only signals we are willing to aggregate across
+# the sessions of one source IP (see score_ip). VOLUME signals (velocity, crawl
+# breadth, no-assets, non-browser UA) are NEVER summed across sessions, because
+# a crowd behind one NAT would otherwise look like one fast, broad crawler.
+DECEPTION_SIGNALS = frozenset({
+    "valid_beacon", "git_decoy", "git_dump", "backup_decoy", "sdk_decoy",
+    "env_decoy", "trap_path", "robots_ignored", "decoy_breadth",
+})
 
 _BROWSER_HINTS = ("mozilla", "chrome", "safari", "firefox", "edg/", "webkit")
 _ASSET_SUFFIXES = (".css", ".js", ".woff", ".woff2", ".png", ".svg", ".ico", ".jpg", ".gif")
 
 # Decoy-only path prefixes, mirrored from the webapp's robots.txt Disallow list.
 DISALLOW_PREFIXES = ("/.git/", "/backup/", "/internal/", "/sdk/", "/admin/")
+
+_GIT_PREFIX = "/.git/"
+
+
+def _git_marker(path: str) -> str:
+    """Classify a /.git/<internal> path into a coarse marker, so we can count
+    *distinct* git internals (the git-dumper breadth signal) without exploding
+    every object SHA into its own bucket."""
+    rest = path[len(_GIT_PREFIX):]
+    if rest.startswith("objects/"):
+        return "objects"
+    if rest.startswith("refs/"):
+        return "refs"
+    if rest.startswith("logs/"):
+        return "logs"
+    if rest.startswith(("info/", "hooks/")):
+        return rest.split("/", 1)[0]
+    if rest in ("head", "orig_head", "fetch_head"):
+        return "head"
+    if rest in ("config", "index", "packed-refs", "description", "commit_editmsg"):
+        return rest
+    return rest.split("/", 1)[0] or "git"
 
 
 def _level_for(score: int) -> str:
@@ -71,6 +107,8 @@ def score_session(events: list[dict], beacons: list[dict]) -> dict[str, Any]:
     page_views = 0
     asset_loads = 0
     unique_paths: set[str] = set()
+    git_markers: set[str] = set()
+    git_objects = 0
 
     first_ts = events[0]["ts"] if events else 0.0
     last_ts = events[-1]["ts"] if events else 0.0
@@ -82,6 +120,17 @@ def score_session(events: list[dict], beacons: list[dict]) -> dict[str, Any]:
         note = e.get("note") or ""
         ts = e.get("ts") or 0.0
         unique_paths.add(path)
+
+        # Any fetch under /.git/ is git-dumper behaviour, whatever its kind: a
+        # human never requests git internals. We score the whole class, not just
+        # /.git/config, and track which distinct internals were touched.
+        if path.startswith(_GIT_PREFIX):
+            fired["git_decoy"] = True
+            decoy_kinds.add("git")
+            marker = _git_marker(path)
+            git_markers.add(marker)
+            if marker == "objects":
+                git_objects += 1
 
         if note == "robots" and robots_read_ts is None:
             robots_read_ts = ts
@@ -112,6 +161,12 @@ def score_session(events: list[dict], beacons: list[dict]) -> dict[str, Any]:
         fired["no_assets"] = True
     if len(decoy_kinds) >= 2:
         fired["decoy_breadth"] = True
+    # git-dumper fingerprint: pulling several distinct git internals, or walking
+    # many objects, is a recovery of the whole repo — not a stray probe. This is
+    # the "confirmed recon" tier that alerts even with no honeytoken beacon.
+    if len(git_markers) >= 2 or git_objects >= 3:
+        fired["git_dump"] = True
+    flags["git_markers"] = sorted(git_markers)
 
     duration = max(last_ts - first_ts, 0.001)
     # Velocity is measured over NON-asset requests only. A real browser loads a
@@ -147,4 +202,65 @@ def score_session(events: list[dict], beacons: list[dict]) -> dict[str, Any]:
         "reasons": reasons,
         "flags": flags,
         "signals": sorted(fired.keys()),
+    }
+
+
+def score_ip(session_results: list[dict], events: list[dict],
+             beacons: list[dict]) -> dict[str, Any]:
+    """Aggregate the sessions of one source IP into a single verdict.
+
+    Identity is ``sha1(ip|ua)`` (store.session_id_for), so an attacker that
+    rotates its User-Agent per request splits into many low-score sessions. This
+    re-unites them WITHOUT punishing a shared NAT IP:
+
+      * ``ip_best`` = the highest single-session score (so VOLUME signals such as
+        velocity/breadth are never summed across sessions — a crowd behind one
+        NAT cannot be made to look like one fast crawler).
+      * DECEPTION signals (bait touched / acted on) are recomputed over the UNION
+        of the IP's events+beacons, so two halves of a UA-rotated git-dump
+        recombine into ``git_dump``. Only these signals add to the score.
+      * FP guard: if the union trips NO deception signal and there is no
+        honeytoken hit, the IP score is exactly ``ip_best`` and cannot rise — N
+        benign humans behind one IP stay none/low regardless of how many
+        sessions or UAs they present.
+      * Any valid honeytoken hit from the IP escalates the IP record to critical
+        (the honeytoken is the one source-independent proof of intent).
+
+    This raises the *IP record* for analyst triage; it never rewrites the verdict
+    of a sibling session, so co-NAT humans are not rebranded as attackers.
+    """
+    sessions = session_results or []
+    best = max(sessions, key=lambda s: s.get("score", 0), default=None)
+    ip_best = best.get("score", 0) if best else 0
+    best_sigs = set(best.get("signals", [])) if best else set()
+
+    union = score_session(events, beacons)
+    union_deception = [s for s in union["signals"] if s in DECEPTION_SIGNALS]
+    confirmed = any(b.get("valid") for b in beacons)
+
+    if not union_deception and not confirmed:
+        score = ip_best
+        signals = sorted(best_sigs)
+    else:
+        bonus = sum(SIGNALS[s][0] for s in union_deception if s not in best_sigs)
+        score = min(100, ip_best + bonus)
+        signals = sorted(best_sigs | set(union_deception))
+    if confirmed:
+        score = 100
+
+    level = _level_for(score)
+    flags = {
+        "session_count": len(sessions),
+        "distinct_uas": len({(e.get("ua") or "") for e in events}),
+        "confirmed_hit": confirmed,
+        "git_markers": union["flags"].get("git_markers", []),
+        "decoy_classes": union["flags"].get("decoy_classes", []),
+    }
+    return {
+        "score": score,
+        "level": level,
+        "reasons": [SIGNALS[s][1] for s in signals],
+        "flags": flags,
+        "signals": signals,
+        "confirmed_hit": confirmed,
     }

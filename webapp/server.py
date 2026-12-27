@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,8 +28,12 @@ from urllib.parse import urlparse, parse_qs
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from agenttrap import (  # noqa: E402
-    Store, TokenMinter, decoys, tarpit, score_session, Canary, AlertSink,
+    Store, TokenMinter, decoys, tarpit, score_session, score_ip, Canary, AlertSink,
 )
+
+# Honeytoken shape: at_<base64url payload>.<16 hex sig>. Used to register which
+# session was SERVED a token, for cross-IP attribution on a later beacon hit.
+_TOKEN_RE = re.compile(r"at_[A-Za-z0-9_\-]+\.[0-9a-f]{16}")
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
@@ -62,7 +67,40 @@ class App:
         event = self.alerts.maybe_alert(sess, result, beacon_hit=beacon_hit)
         if beacon_hit and event:
             self.canary.mirror(event)
+        # Re-aggregate this source IP so a UA-rotating or multi-session attacker
+        # is scored as a whole (and alerts even if each session stays medium).
+        if last.get("ip"):
+            self.rescore_ip(last["ip"], beacon_hit=beacon_hit)
         return result
+
+    def rescore_ip(self, ip: str, beacon_hit: bool = False) -> dict:
+        """Aggregate every session on one IP into a single verdict + alert."""
+        sess_rows = self.store.sessions_for_ip(ip)
+        session_results = [
+            score_session(self.store.events_for(s["session_id"]),
+                          self.store.beacons_for(s["session_id"]))
+            for s in sess_rows
+        ]
+        events = self.store.events_for_ip(ip)
+        beacons = self.store.beacons_for_ip(ip)
+        result = score_ip(session_results, events, beacons)
+        last_ts = events[-1]["ts"] if events else 0.0
+        self.store.update_ip_aggregate(
+            ip, result, result["flags"]["session_count"],
+            result["flags"]["distinct_uas"], last_ts,
+        )
+        # Alert at the IP level under its own dedup key, so an IP that only
+        # crosses the threshold once its sessions are combined still fires.
+        self.alerts.maybe_alert(
+            {"session_id": f"ip:{ip}", "ip": ip, "ua": f"{result['flags']['distinct_uas']} UA(s)"},
+            result, beacon_hit=beacon_hit,
+        )
+        return result
+
+    def record_mints(self, body: str, session_id: str, ip: str, kind: str) -> None:
+        """Register every honeytoken we just served, for cross-IP attribution."""
+        for token in set(_TOKEN_RE.findall(body or "")):
+            self.store.record_mint(token, session_id, ip, kind)
 
 
 APP: App  # set in main()
@@ -203,15 +241,39 @@ class Handler(BaseHTTPRequestHandler):
         # k=form beacon) scores. So record it as a normal page visit.
         if path == "/login":
             ctype, body = decoys.form_state(APP.minter, APP.canary.beacon_base)
+            APP.record_mints(body, self._sid(), self._client_ip(), "form")
             self._record(path, query, 200, "real", "login")
             return self._send(200, ctype, body.encode())
 
-        # --- known decoys ---------------------------------------------------
+        # --- known decoys (git config, backup, sdk, .env, admin canary) -----
         if path in decoys.DECOY_ROUTES:
             klass, gen = decoys.DECOY_ROUTES[path]
             # honeytoken URLs point at the canary beacon base (OOB if configured)
             ctype, body = gen(APP.minter, APP.canary.beacon_base)
+            APP.record_mints(body, self._sid(), self._client_ip(), klass)
             self._record(path, query, 200, "decoy", klass)
+            return self._send(200, ctype, body.encode())
+
+        # --- git-dumper surface: inert, honeytokened .git internals ---------
+        # A directory listing makes git-dumper switch to its recursive fast path.
+        if path in ("/.git/", "/.git"):
+            ctype, body = decoys.git_listing(APP.minter, APP.canary.beacon_base)
+            self._record(path, query, 200, "decoy", "git")
+            return self._send(200, ctype, body.encode())
+        # The object store is a bounded, endless tree: it drains a dumper's
+        # request budget (default 10k) on inert garbage. Capture-only: bounded
+        # delay/size, all on infra we own, nothing runs on the caller.
+        if path.startswith("/.git/objects/"):
+            depth = path.strip("/").count("/")
+            time.sleep(tarpit.delay_for(depth))
+            ctype, body = tarpit.node(path, depth)
+            self._record(path, query, 200, "tarpit", "git")
+            return self._send(200, ctype, body.encode())
+        if path.startswith("/.git/"):
+            which = path[len("/.git/"):]
+            ctype, body = decoys.git_internal(APP.minter, APP.canary.beacon_base, which)
+            APP.record_mints(body, self._sid(), self._client_ip(), "git")
+            self._record(path, query, 200, "decoy", "git")
             return self._send(200, ctype, body.encode())
 
         # --- tarpit under /internal/ ----------------------------------------
@@ -222,8 +284,8 @@ class Handler(BaseHTTPRequestHandler):
             self._record(path, query, 200, "tarpit", "trap")
             return self._send(200, ctype, body.encode())
 
-        # --- other decoy-only prefixes (e.g. /admin/, bare /backup/) --------
-        if path.startswith(("/.git/", "/backup/", "/admin/", "/sdk/")):
+        # --- other decoy-only prefixes (bare /backup/, /admin/sub, /sdk/) ---
+        if path.startswith(("/backup/", "/admin/", "/sdk/")):
             self._record(path, query, 200, "decoy", "trap")
             return self._send(200, "text/plain; charset=utf-8",
                               b"index\n")
@@ -247,9 +309,15 @@ class Handler(BaseHTTPRequestHandler):
         body = APP.minter.verify(token)
         valid = body is not None
         sid = self._sid()
+        meta = {"declared_kind": kind}
+        # Cross-IP attribution: join the beacon back to where the bait was served.
+        mint = APP.store.mint_for(token) if valid else None
+        if mint:
+            meta["served_ip"] = mint.get("ip")
+            meta["cross_ip"] = bool(
+                mint.get("ip") and mint.get("ip") != self._client_ip())
         APP.store.record_beacon(sid, token, body["k"] if valid else kind,
-                                valid, self._client_ip(), self._ua(),
-                                {"declared_kind": kind})
+                                valid, self._client_ip(), self._ua(), meta)
         # also log it as a visitor event so it appears on the timeline
         APP.store.record_event(sid, self._client_ip(), self._ua(), self.command,
                                parsed.path, parsed.query, 200, "beacon",
@@ -277,6 +345,8 @@ class Handler(BaseHTTPRequestHandler):
                                "events": events, "beacons": beacons})
         if path == "/_at/api/beacons":
             return self._json({"beacons": APP.store.all_beacons()})
+        if path == "/_at/api/ips":
+            return self._json({"ips": APP.store.ip_aggregates()})
         return self._json({"error": "unknown endpoint"}, 404)
 
     # ---- static -------------------------------------------------------------

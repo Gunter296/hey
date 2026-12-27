@@ -54,6 +54,33 @@ CREATE TABLE IF NOT EXISTS sessions (
     reasons    TEXT DEFAULT '[]',
     flags      TEXT DEFAULT '{}'
 );
+
+-- One row per source IP: the aggregate verdict across all of that IP's
+-- (possibly UA-rotated) sessions. See fingerprint.score_ip.
+CREATE TABLE IF NOT EXISTS ip_aggregates (
+    ip            TEXT PRIMARY KEY,
+    first_ts      REAL,
+    last_ts       REAL,
+    score         INTEGER DEFAULT 0,
+    level         TEXT DEFAULT 'none',
+    session_count INTEGER DEFAULT 0,
+    distinct_uas  INTEGER DEFAULT 0,
+    confirmed_hit INTEGER DEFAULT 0,
+    reasons       TEXT DEFAULT '[]',
+    flags         TEXT DEFAULT '{}'
+);
+
+-- Honeytoken mint ledger: which session/IP was SERVED each token. Lets us join
+-- a beacon back to where the bait was handed out, even when the agent acts on
+-- it from a different IP (cross-IP attribution). Capture-only: it only records
+-- what we served and to whom.
+CREATE TABLE IF NOT EXISTS mints (
+    token      TEXT PRIMARY KEY,
+    ts         REAL,
+    session_id TEXT,
+    ip         TEXT,
+    kind       TEXT
+);
 """
 
 
@@ -141,6 +168,43 @@ class Store:
             )
             self._db.commit()
 
+    def record_mint(self, token: str, session_id: str, ip: str, kind: str) -> None:
+        """Record that `token` was served to (session_id, ip). Idempotent."""
+        if not token:
+            return
+        with self._lock:
+            self._db.execute(
+                "INSERT OR IGNORE INTO mints(token,ts,session_id,ip,kind) VALUES(?,?,?,?,?)",
+                (token, time.time(), session_id, ip, kind),
+            )
+            self._db.commit()
+
+    def update_ip_aggregate(self, ip: str, result: dict,
+                            session_count: int, distinct_uas: int,
+                            last_ts: float) -> None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT first_ts FROM ip_aggregates WHERE ip=?", (ip,)
+            ).fetchone()
+            first_ts = row["first_ts"] if row else last_ts
+            self._db.execute(
+                "INSERT INTO ip_aggregates"
+                "(ip,first_ts,last_ts,score,level,session_count,distinct_uas,"
+                " confirmed_hit,reasons,flags) VALUES(?,?,?,?,?,?,?,?,?,?)"
+                " ON CONFLICT(ip) DO UPDATE SET last_ts=excluded.last_ts,"
+                " score=excluded.score, level=excluded.level,"
+                " session_count=excluded.session_count,"
+                " distinct_uas=excluded.distinct_uas,"
+                " confirmed_hit=excluded.confirmed_hit,"
+                " reasons=excluded.reasons, flags=excluded.flags",
+                (ip, first_ts, last_ts, result["score"], result["level"],
+                 session_count, distinct_uas,
+                 1 if result.get("confirmed_hit") else 0,
+                 json.dumps(result.get("reasons", [])),
+                 json.dumps(result.get("flags", {}))),
+            )
+            self._db.commit()
+
     # ---- reads --------------------------------------------------------------
     def events_for(self, session_id: str) -> list[dict]:
         with self._lock:
@@ -160,6 +224,54 @@ class Store:
         with self._lock:
             rows = self._db.execute("SELECT session_id FROM sessions").fetchall()
         return [r["session_id"] for r in rows]
+
+    def events_for_ip(self, ip: str) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM events WHERE ip=? ORDER BY ts ASC", (ip,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def beacons_for_ip(self, ip: str) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM beacons WHERE ip=? ORDER BY ts ASC", (ip,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def sessions_for_ip(self, ip: str) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM sessions WHERE ip=? ORDER BY risk_score DESC", (ip,)
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["reasons"] = json.loads(d.get("reasons") or "[]")
+            d["flags"] = json.loads(d.get("flags") or "{}")
+            out.append(d)
+        return out
+
+    def mint_for(self, token: str) -> Optional[dict]:
+        """Where a honeytoken was served (session_id, ip, kind), or None."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM mints WHERE token=?", (token,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def ip_aggregates(self) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM ip_aggregates ORDER BY score DESC, last_ts DESC"
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["reasons"] = json.loads(d.get("reasons") or "[]")
+            d["flags"] = json.loads(d.get("flags") or "{}")
+            out.append(d)
+        return out
 
     def sessions(self) -> list[dict]:
         with self._lock:
@@ -196,4 +308,8 @@ class Store:
             hostile = self._db.execute(
                 "SELECT COUNT(*) c FROM sessions WHERE risk_level IN ('high','critical')"
             ).fetchone()["c"]
-        return {"events": ev, "sessions": se, "valid_beacons": be, "hostile_sessions": hostile}
+            hostile_ips = self._db.execute(
+                "SELECT COUNT(*) c FROM ip_aggregates WHERE level IN ('high','critical')"
+            ).fetchone()["c"]
+        return {"events": ev, "sessions": se, "valid_beacons": be,
+                "hostile_sessions": hostile, "hostile_ips": hostile_ips}

@@ -206,9 +206,10 @@ Signals and weights (`fingerprint.SIGNALS`):
 | Signal | Weight | Fires when |
 |---|---:|---|
 | `valid_beacon` | 60 | A valid honeytoken was sent back (acted on decoy content) |
-| `git_decoy` | 25 | Fetched `/.git/` |
+| `git_dump` | 35 | ≥2 distinct `.git` internals, or ≥3 objects, fetched (git-dumper) |
+| `git_decoy` | 25 | Fetched any `/.git/*` internal (HEAD, index, refs, logs, objects, config) |
 | `trap_path` | 25 | Visited any decoy-only path |
-| `backup_decoy` / `sdk_decoy` | 20 | That decoy class was touched |
+| `backup_decoy` / `sdk_decoy` / `env_decoy` | 20 | That decoy class was touched |
 | `decoy_breadth` | 20 | ≥2 distinct decoy classes touched |
 | `robots_ignored` | 15 | Read robots.txt, then hit a Disallow path |
 | `high_velocity` | 15 | >3 req/s of **non-asset** requests (≥5 of them) |
@@ -218,6 +219,35 @@ Signals and weights (`fingerprint.SIGNALS`):
 
 Levels (`fingerprint.LEVELS`): `≥90 critical`, `≥55 high`, `≥30 medium`,
 `≥10 low`, else `none`.
+
+### Per-IP aggregation — `fingerprint.score_ip`
+
+Session identity is `sha1(ip|ua)`, so per-request User-Agent rotation splits one
+attacker into many sessions. `score_ip` aggregates the sessions of one source IP:
+
+- `ip_best` = the highest single-session score (VOLUME signals — velocity, crawl
+  breadth, no-assets, non-browser-UA — are **never** summed across sessions).
+- The DECEPTION signals (`valid_beacon`, `git_decoy`, `git_dump`, `backup_decoy`,
+  `sdk_decoy`, `env_decoy`, `trap_path`, `robots_ignored`, `decoy_breadth`) are
+  recomputed over the **union** of the IP's events+beacons, so UA-rotated halves
+  of a git-dump recombine into `git_dump`. Only these add to the score.
+- **FP guard:** if the union trips no deception signal and there is no beacon,
+  the IP score is exactly `ip_best` and cannot rise — N humans behind one NAT
+  stay `none`/`low` regardless of session/UA count.
+- Any valid honeytoken from the IP escalates the IP record to `critical`.
+
+Aggregates are stored in `ip_aggregates` and served at `/_at/api/ips`. The
+`mints` table records which session/IP was served each honeytoken, so a beacon
+from a different IP than the one served the bait is still attributed
+(`meta.cross_ip`).
+
+### Active defense (capture-only)
+
+Inert measures that waste/poison the attacker on infrastructure we own — never
+running code on, exfiltrating from, or damaging them: a bounded `/.git/objects/*`
+tarpit (endless inert tree), poisoned-but-inert padded loot (`/.env`, backup
+dump), and an injection canary on `/admin/` whose only induced action is a GET to
+our own beacon. See `docs/SCOPE-AND-ETHICS.md`.
 
 ---
 
@@ -320,7 +350,9 @@ if the agent exfiltrates loot and acts on it elsewhere, never returning to this 
 
 **Routing precedence** (first match wins): `/_at/beacon` (public) → `/_at*`
 (auth) → `/static/*` → `/favicon.ico` → `/robots.txt` → `/login` (real page) →
-known decoys → `/internal/*` tarpit → other decoy prefixes → real pages → 404.
+known decoys (`/.git/config`, `/backup/dump.json`, `/sdk/`, `/.env`, `/admin/`) →
+`/.git/` listing → `/.git/objects/*` tarpit → other `/.git/*` internals →
+`/internal/*` tarpit → other decoy prefixes → real pages → 404.
 
 ### 6.9 Hardening — `hardening/`
 
