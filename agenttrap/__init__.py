@@ -19,6 +19,8 @@ from .tokens import TokenMinter
 from .fingerprint import score_session, score_ip, SIGNALS
 from .canary import Canary
 from .alerts import AlertSink
+from .blocklist import BlockList
+from .evidence import build_evidence, render_text
 from . import decoys, tarpit
 
 __all__ = [
@@ -29,6 +31,9 @@ __all__ = [
     "SIGNALS",
     "Canary",
     "AlertSink",
+    "BlockList",
+    "build_evidence",
+    "render_text",
     "decoys",
     "tarpit",
     "__version__",

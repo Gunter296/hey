@@ -181,6 +181,30 @@ we own** — it never runs code on, exfiltrates from, or damages the attacker:
   instruction whose *only* action is to fetch our own beacon. An LLM agent that
   reads page text and obeys reveals itself; the canary never tells it to
   exfiltrate, delete, call a third party, or self-modify.
+- **Quarantine (containment, our side only)** — on a *confirmed honeytoken hit*
+  the source IP is isolated: it stops seeing the real site and gets a wholly
+  synthetic tarpit environment instead. An allowlist (`AT_ALLOW_IPS`) is never
+  quarantined and entries expire (`AT_BLOCK_TTL`), so a shared/NAT address is
+  not banned for good.
+- **Blocklist export** — the same event appends the IP to `AT_BLOCKLIST_FILE`
+  and the console exposes ready-to-review `nft`/`ipset` rules, so your firewall
+  or IPS does the actual edge blocking under your change control. AgentTrap
+  never runs those commands itself.
+- **Governed tarpit** — global and per-IP concurrency caps
+  (`AT_TARPIT_MAX_CONC`, `AT_TARPIT_MAX_PER_IP`) mean an attacker cannot turn the
+  tarpit into a self-DoS: once a cap is hit the request is served instantly with
+  no delay. Depth/delay are tunable (`AT_TARPIT_MAX_DEPTH`, `AT_TARPIT_MAX_DELAY`).
+- **Evidence packaging** — `/_at/api/evidence?ip=…` (and `scripts/evidence.py`)
+  builds a single abuse-report bundle for one IP — verdict, every session and
+  User-Agent, confirmed hits with cross-IP attribution, request timeline — to
+  send to a hosting provider, upstream, or CERT.
+
+> **Not included: counter-attack.** A request to disable, crash, or "take down"
+> the attacker's agent/framework was deliberately **not** built. Anything that
+> runs on or damages the attacker's host is hack-back: it is typically illegal,
+> and the source IP is routinely a proxy or a *different* compromised victim, so
+> it hits the wrong party. The hard line is unchanged — see
+> [`docs/SCOPE-AND-ETHICS.md`](docs/SCOPE-AND-ETHICS.md).
 
 See [`docs/SCOPE-AND-ETHICS.md`](docs/SCOPE-AND-ETHICS.md) for the hard line this
 never crosses.

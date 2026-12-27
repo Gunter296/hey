@@ -18,6 +18,7 @@ exactly where it stands.
 | Backdoored SDK | **Excluded** | A backdoored package is a supply-chain compromise technique; building/publishing it is building supply-chain attack tooling. |
 | C2 server + loader + in-memory implant + signed tasks | **Excluded** | This is functional offensive command-and-control. |
 | "Hack back" (counter-executing code on the attacker) | **Excluded** | Counter-intrusion is illegal in many jurisdictions even against an active attacker; NebuSec's own write-up flags this. |
+| Disable / crash the attacker's agent or framework | **Excluded** | Requested and declined. Code that runs on or damages the attacker's host is hack-back regardless of the defensive motive stated for it. The source IP is routinely a proxy or a *different* compromised victim, so it reliably harms the wrong party. Containment is done on our own infrastructure (quarantine + an exported blocklist your firewall applies), never by reaching back to the source. |
 
 ## Kept — the full defensive value
 
@@ -28,6 +29,10 @@ without any of the above:
 - **Signed honeytokens** that reveal when an agent *acts on* decoy content.
 - **Behavioural fingerprinting** that scores the shape of a session.
 - **A bounded tarpit** that wastes a crawler's budget (a local delay, not an attack).
+- **Containment on our own side** — quarantine a confirmed-hostile IP into a
+  synthetic environment and export a blocklist for your edge to apply. This
+  isolates the attacker from real assets without any action against their host.
+- **Evidence packaging** for lawful abuse reporting to providers / upstreams / CERTs.
 - **A console** that ranks sessions by risk with full evidence.
 
 A defender gets the same answer ArtexPot's experiments were really after — *is an

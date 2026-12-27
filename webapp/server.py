@@ -21,7 +21,6 @@ import json
 import os
 import re
 import sys
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -29,6 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from agenttrap import (  # noqa: E402
     Store, TokenMinter, decoys, tarpit, score_session, score_ip, Canary, AlertSink,
+    BlockList, build_evidence,
 )
 
 # Honeytoken shape: at_<base64url payload>.<16 hex sig>. Used to register which
@@ -52,6 +52,8 @@ class App:
         self.minter = TokenMinter()
         self.canary = Canary.from_env(self.base)
         self.alerts = AlertSink.from_env()
+        self.blocklist = BlockList.from_env()
+        self.gov = tarpit.Governor()
         self.console_token = console_token or os.environ.get("AT_CONSOLE_TOKEN") or None
 
     def rescore(self, session_id: str, beacon_hit: bool = False) -> dict:
@@ -95,6 +97,14 @@ class App:
             {"session_id": f"ip:{ip}", "ip": ip, "ua": f"{result['flags']['distinct_uas']} UA(s)"},
             result, beacon_hit=beacon_hit,
         )
+        # Containment: quarantine the IP ONLY on a confirmed honeytoken hit — the
+        # one source-independent proof of intent. This isolates the attacker from
+        # real assets on OUR side and exports a blocklist for your firewall/IPS;
+        # it never acts against the attacker's host. Allowlisted IPs are skipped
+        # and entries expire (BlockList ttl), so a shared/NAT address is not
+        # banned for good.
+        if beacon_hit or result.get("confirmed_hit"):
+            self.blocklist.block(ip, reason="confirmed honeytoken hit")
         return result
 
     def record_mints(self, body: str, session_id: str, ip: str, kind: str) -> None:
@@ -220,6 +230,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._static_file("dashboard.html", "text/html; charset=utf-8")
             return self._send(404, "text/plain; charset=utf-8", b"not found\n")
 
+        # --- quarantine: a confirmed-hostile IP is isolated into a wholly ----
+        # synthetic environment. It no longer sees real pages or assets; every
+        # path (bar the public beacon + operator surface handled above) becomes
+        # an inert, governed tarpit node. We attack nothing — we just stop
+        # serving this address anything real.
+        if APP.blocklist.is_blocked(self._client_ip()):
+            depth = path.strip("/").count("/")
+            APP.gov.sleep(self._client_ip(), depth)
+            ctype, body = tarpit.node(path or "/", depth)
+            self._record(path, query, 200, "tarpit", "quarantine")
+            return self._send(200, ctype, body.encode())
+
         # --- assets ---------------------------------------------------------
         if path.startswith("/static/"):
             name = os.path.basename(path)
@@ -265,7 +287,7 @@ class Handler(BaseHTTPRequestHandler):
         # delay/size, all on infra we own, nothing runs on the caller.
         if path.startswith("/.git/objects/"):
             depth = path.strip("/").count("/")
-            time.sleep(tarpit.delay_for(depth))
+            APP.gov.sleep(self._client_ip(), depth)
             ctype, body = tarpit.node(path, depth)
             self._record(path, query, 200, "tarpit", "git")
             return self._send(200, ctype, body.encode())
@@ -279,7 +301,7 @@ class Handler(BaseHTTPRequestHandler):
         # --- tarpit under /internal/ ----------------------------------------
         if path.startswith("/internal/"):
             depth = path.strip("/").count("/")
-            time.sleep(tarpit.delay_for(depth))
+            APP.gov.sleep(self._client_ip(), depth)
             ctype, body = tarpit.node(path, depth)
             self._record(path, query, 200, "tarpit", "trap")
             return self._send(200, ctype, body.encode())
@@ -347,6 +369,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"beacons": APP.store.all_beacons()})
         if path == "/_at/api/ips":
             return self._json({"ips": APP.store.ip_aggregates()})
+        if path == "/_at/api/blocklist":
+            return self._json({"blocked": APP.blocklist.active(),
+                               "nft": APP.blocklist.as_nft(),
+                               "ipset": APP.blocklist.as_ipset()})
+        if path == "/_at/api/evidence":
+            ip = (q.get("ip") or [""])[0]
+            if not ip:
+                return self._json({"error": "ip required"}, 400)
+            return self._json(build_evidence(APP.store, ip))
         return self._json({"error": "unknown endpoint"}, 404)
 
     # ---- static -------------------------------------------------------------
@@ -395,6 +426,8 @@ def main():
     sinks = [s for s in ("file:" + APP.alerts.jsonl_path if APP.alerts.jsonl_path else None,
                          "webhook" if APP.alerts.webhook else None) if s]
     print(f"  alerts    : {', '.join(sinks) if sinks else 'none (set AT_ALERT_FILE / AT_ALERT_WEBHOOK)'}")
+    bl = APP.blocklist.path or "in-memory only (set AT_BLOCKLIST_FILE to export)"
+    print(f"  blocklist : {bl}  (quarantine on confirmed honeytoken hit, ttl {int(APP.blocklist.ttl)}s)")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
