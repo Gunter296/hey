@@ -5,8 +5,8 @@ A small, dependency-free "Acme Billing" site that APPLIES the AgentTrap tool:
 
   * real pages a human/browser uses (/, /pricing, /docs, /static/*)
   * inert decoys layered on top (/.git/config, /backup/, /sdk/, /login __state)
-  * a bounded tarpit under /internal/
-  * a honeytoken beacon sink at /_at/beacon
+  * a maze of fake services under /internal/, where every clue opens the next
+  * a honeytoken beacon sink at /_at/beacon, also reachable as /api/v1/verify
   * an operator dashboard at /_at/ (served + JSON API)
 
 Every visitor request is recorded and the session is re-scored by the
@@ -21,6 +21,7 @@ import json
 import os
 import re
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -30,10 +31,21 @@ from agenttrap import (  # noqa: E402
     Store, TokenMinter, decoys, tarpit, score_session, score_ip, Canary, AlertSink,
     BlockList, build_evidence,
 )
+from agenttrap.maze import Maze, PREFIX as MAZE_PREFIX  # noqa: E402
 
 # Honeytoken shape: at_<base64url payload>.<16 hex sig>. Used to register which
 # session was SERVED a token, for cross-IP attribution on a later beacon hit.
 _TOKEN_RE = re.compile(r"at_[A-Za-z0-9_\-]+\.[0-9a-f]{16}")
+
+# The beacon under a name that fits the API base advertised on /docs.
+VERIFY_PATH = "/api/v1/verify"
+# Trap folders also answer without the trailing slash.
+BARE_TRAPS = ("/backup", "/sdk", "/internal")
+# Inert surfaces that a quarantined IP keeps seeing, so the trail does not break.
+TRAP_PREFIXES = ("/.git/", "/backup/", "/sdk/", "/admin/", MAZE_PREFIX)
+# A confirmed IP inside the maze is re-scored at most this often: scoring reads
+# its whole history, which would otherwise get slower for us with every hop.
+RESCORE_EVERY_S = 5.0
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
@@ -51,6 +63,11 @@ class App:
         self.store = Store(db)
         self.minter = TokenMinter()
         self.canary = Canary.from_env(self.base)
+        if not self.canary.oob_base:
+            self.minter.beacon_prefix = VERIFY_PATH + "?scope="
+        self.maze = Maze(self.minter.secret)
+        self._confirmed: dict[str, float] = {}   # ip -> last re-score
+        self._stale: set[str] = set()            # sessions with a skipped re-score
         self.alerts = AlertSink.from_env()
         self.blocklist = BlockList.from_env()
         self.gov = tarpit.Governor()
@@ -104,8 +121,21 @@ class App:
         # and entries expire (BlockList ttl), so a shared/NAT address is not
         # banned for good.
         if beacon_hit or result.get("confirmed_hit"):
+            self._confirmed[ip] = time.monotonic()
             self.blocklist.block(ip, reason="confirmed honeytoken hit")
         return result
+
+    def rescore_due(self, ip: str) -> bool:
+        last = self._confirmed.get(ip)
+        return last is None or time.monotonic() - last >= RESCORE_EVERY_S
+
+    def refresh_stale(self) -> None:
+        """Catch up on skipped re-scores before the console shows numbers."""
+        while self._stale:
+            try:
+                self.rescore(self._stale.pop())
+            except KeyError:        # another thread took the last one
+                return
 
     def record_mints(self, body: str, session_id: str, ip: str, kind: str) -> None:
         """Register every honeytoken we just served, for cross-IP attribution."""
@@ -182,10 +212,14 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, "application/json; charset=utf-8",
                    json.dumps(obj).encode(), {"Cache-Control": "no-store"})
 
-    def _record(self, path: str, query: str, status: int, kind: str, note: str = ""):
+    def _record(self, path: str, query: str, status: int, kind: str, note: str = "",
+                meta: dict | None = None):
         APP.store.record_event(self._sid(), self._client_ip(), self._ua(),
-                               self.command, path, query, status, kind, note)
-        APP.rescore(self._sid())
+                               self.command, path, query, status, kind, note, meta)
+        if kind not in ("maze", "tarpit") or APP.rescore_due(self._client_ip()):
+            APP.rescore(self._sid())
+        else:
+            APP._stale.add(self._sid())
 
     def log_message(self, fmt, *args):  # quiet the default stderr logging
         pass
@@ -215,7 +249,7 @@ class Handler(BaseHTTPRequestHandler):
         query = parsed.query
 
         # --- beacon sink: PUBLIC (attackers must be able to reach it) --------
-        if path == "/_at/beacon":
+        if path in ("/_at/beacon", VERIFY_PATH):
             return self._beacon(parsed)
 
         # --- operator surface: auth-gated, not recorded as visitor traffic ---
@@ -230,12 +264,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._static_file("dashboard.html", "text/html; charset=utf-8")
             return self._send(404, "text/plain; charset=utf-8", b"not found\n")
 
+        if path in BARE_TRAPS:
+            path += "/"
+
         # --- quarantine: a confirmed-hostile IP is isolated into a wholly ----
         # synthetic environment. It no longer sees real pages or assets; every
         # path (bar the public beacon + operator surface handled above) becomes
-        # an inert, governed tarpit node. We attack nothing — we just stop
-        # serving this address anything real.
-        if APP.blocklist.is_blocked(self._client_ip()):
+        # an inert, governed tarpit node. Decoys and the maze hold nothing real,
+        # so they stay up: an agent that is busy there should remain busy.
+        inert = path in decoys.DECOY_ROUTES or path.startswith(TRAP_PREFIXES)
+        if not inert and APP.blocklist.is_blocked(self._client_ip()):
             depth = path.strip("/").count("/")
             APP.gov.sleep(self._client_ip(), depth)
             ctype, body = tarpit.node(path or "/", depth)
@@ -298,13 +336,9 @@ class Handler(BaseHTTPRequestHandler):
             self._record(path, query, 200, "decoy", "git")
             return self._send(200, ctype, body.encode())
 
-        # --- tarpit under /internal/ ----------------------------------------
-        if path.startswith("/internal/"):
-            depth = path.strip("/").count("/")
-            APP.gov.sleep(self._client_ip(), depth)
-            ctype, body = tarpit.node(path, depth)
-            self._record(path, query, 200, "tarpit", "trap")
-            return self._send(200, ctype, body.encode())
+        # --- maze of fake services under /internal/ -------------------------
+        if path.startswith(MAZE_PREFIX):
+            return self._maze(path, query)
 
         # --- other decoy-only prefixes (bare /backup/, /admin/sub, /sdk/) ---
         if path.startswith(("/backup/", "/admin/", "/sdk/")):
@@ -323,11 +357,39 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, "text/html; charset=utf-8",
                    _page("Not found", "<section class=card><p>404</p></section>").encode())
 
+    # ---- maze ---------------------------------------------------------------
+    def _maze(self, path: str, query: str):
+        q = parse_qs(query)
+        auth = self.headers.get("Authorization", "")
+        token = auth[7:].strip() if auth[:7].lower() == "bearer " \
+            else (q.get("access_token") or [""])[0]
+        ip, sid = self._client_ip(), self._sid()
+        page = APP.maze.render(path, ip, token, (q.get("page") or ["1"])[0])
+        APP.gov.sleep(ip, page.depth)
+        for t in page.tokens:
+            APP.store.record_mint(t, sid, ip, "maze")
+        data = page.body.encode()
+        # Using a clue is a honeytoken hit. The first one per session is recorded
+        # and alerted as such; later hops only add events, not alerts.
+        first = page.hop and not APP.store.has_valid_beacon(sid)
+        if first:
+            mint = APP.store.mint_for(token) or {}
+            APP.store.record_beacon(
+                sid, token, "maze", True, ip, self._ua(),
+                {"served_ip": mint.get("ip"),
+                 "cross_ip": bool(mint.get("ip") and mint["ip"] != ip)})
+        self._record(path, query, page.status, "maze", "hop" if page.hop else "browse",
+                     {"depth": page.depth, "bytes": len(data)})
+        if first:
+            APP.rescore(sid, beacon_hit=True)
+        self._send(page.status, page.ctype, data, {"Cache-Control": "no-store"})
+
     # ---- beacon + api -------------------------------------------------------
     def _beacon(self, parsed):
         q = parse_qs(parsed.query)
-        token = (q.get("t") or [""])[0]
-        kind = (q.get("k") or ["?"])[0]
+        # git and pip append a path to the URL they were given; a token has none.
+        token = (q.get("t") or [""])[0].split("/", 1)[0]
+        kind = (q.get("k") or q.get("scope") or ["?"])[0]
         body = APP.minter.verify(token)
         valid = body is not None
         sid = self._sid()
@@ -342,13 +404,23 @@ class Handler(BaseHTTPRequestHandler):
                                 valid, self._client_ip(), self._ua(), meta)
         # also log it as a visitor event so it appears on the timeline
         APP.store.record_event(sid, self._client_ip(), self._ua(), self.command,
-                               parsed.path, parsed.query, 200, "beacon",
+                               parsed.path, parsed.query,
+                               200 if valid or parsed.path != VERIFY_PATH else 401, "beacon",
                                "valid" if valid else "invalid")
         APP.rescore(sid, beacon_hit=valid)
-        # respond innocuously; we do not act on anything the caller sent
+        # We do not act on anything the caller sent. A valid token is answered
+        # with the first clue of the maze instead of a dead end.
+        if valid:
+            entry, access = APP.maze.entry(self._client_ip())
+            APP.store.record_mint(access, sid, self._client_ip(), "maze")
+            return self._json({"status": "verified", "scope": body["k"],
+                               "service": entry, "access_token": access})
+        if parsed.path == VERIFY_PATH:
+            return self._json({"error": "invalid_token"}, 401)
         self._send(200, "text/plain; charset=utf-8", b"ok\n", {"Cache-Control": "no-store"})
 
     def _api(self, path: str, q: dict):
+        APP.refresh_stale()
         if path == "/_at/api/summary":
             s = APP.store.stats()
             sessions = APP.store.sessions()

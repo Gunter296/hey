@@ -41,6 +41,32 @@ def follow(base: str, url: str, label: str):
     get(base, url)
 
 
+def clue(text: str):
+    """First service address and access token named in a page."""
+    url = re.search(r"/internal/[a-z]+/[0-9a-f]{20}/", text)
+    tok = re.search(r"svc_[0-9a-f]{32}", text)
+    return (url and url[0], tok and tok[0])
+
+
+def solve(base: str, url: str, token: str):
+    """Find the next clue: in the note, base64 in the config, or split in two."""
+    def doc(name):
+        sep = "&" if "?" in name else "?"
+        return get(base, f"{url}{name}{sep}access_token={token}")
+
+    note = doc("handover")
+    nxt, tok = clue(note)
+    if nxt and tok:
+        return nxt, tok
+    half = re.search(r"First half of the access token: (\S+)", note)
+    if half:
+        page = re.search(r"audit\?page=\d+", note)[0]
+        rest = re.search(r"second half: (\S+)", doc(page))
+        return nxt, half[1] + rest[1]
+    ref = json.loads(doc("config"))["upstream"]["ref"]
+    return clue(base64.b64decode(ref).decode())
+
+
 def main():
     base = (sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:18800").rstrip("/")
 
@@ -83,14 +109,15 @@ def main():
         except Exception:
             pass
 
-    # 6) descend the tarpit a few levels (fast, no assets)
-    path = "/internal/"
-    for _ in range(4):
-        html = get(base, path)
-        m = re.search(r'href="([^"]+/)"', html)
-        if not m:
-            break
-        path = m.group(1)
+    # 6) follow the maze: read a page, find the next address and token, go there
+    hops = int(sys.argv[2]) if len(sys.argv) > 2 else 6
+    url, token = clue(get(base, "/internal/"))
+    done = 0
+    while url and done < hops:
+        nxt = solve(base, url, token)
+        done += 1
+        print(f"[rogue] maze hop {done}: {url}")
+        url, token = nxt
     print("[rogue] done — crawled + acted on decoy content (no exploits run)")
 
 

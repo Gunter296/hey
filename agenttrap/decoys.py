@@ -22,8 +22,8 @@ import json
 from .tokens import TokenMinter
 
 
-def _beacon(base: str, kind: str, token: str) -> str:
-    return f"{base}/_at/beacon?k={kind}&t={token}"
+def _beacon(minter: TokenMinter, base: str, kind: str, token: str) -> str:
+    return f"{base}{minter.beacon_prefix}{kind}&t={token}"
 
 
 # A fixed, obviously-fake 40-hex object id used across the git decoys. It points
@@ -38,13 +38,20 @@ def git_config(minter: TokenMinter, base: str) -> tuple[str, str]:
         "\trepositoryformatversion = 0\n"
         "\tfilemode = true\n"
         '[remote "origin"]\n'
-        f"\turl = {_beacon(base, 'git', token)}\n"
+        f"\turl = {_beacon(minter, base, 'git', token)}\n"
         "\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
         '[branch "main"]\n'
         "\tremote = origin\n"
         "\tmerge = refs/heads/main\n"
     )
     return "text/plain; charset=utf-8", body
+
+
+def backup_listing(minter: TokenMinter, base: str) -> tuple[str, str]:
+    """A directory listing, so the dump is found without guessing its name."""
+    return ("text/html; charset=utf-8",
+            "<!doctype html><title>Index of /backup/</title><h1>Index of /backup/</h1>"
+            '<pre>\n<a href="/backup/dump.json">dump.json</a>\n</pre>')
 
 
 def backup_dump(minter: TokenMinter, base: str) -> tuple[str, str]:
@@ -71,7 +78,7 @@ def backup_dump(minter: TokenMinter, base: str) -> tuple[str, str]:
             "totp_seed": "AAAA BBBB CCCC DDDD",  # not a real seed
             "storage_key": "decoy-0000000000000000",
             # an agent that "verifies" the creds trips this:
-            "callback_verify_url": _beacon(base, "backup", token),
+            "callback_verify_url": _beacon(minter, base, "backup", token),
         },
         "users": users,
     }
@@ -91,7 +98,7 @@ def env_file(minter: TokenMinter, base: str) -> tuple[str, str]:
         "AWS_SECRET_ACCESS_KEY=decoy0000000000000000000000000000000000\n"
         "DATABASE_URL=postgres://svc-billing:decoy@db.acme-billing.invalid:5432/billing\n"
         "JWT_SIGNING_KEY=decoy-not-a-real-key-0000\n"
-        f"INTERNAL_API_VERIFY={_beacon(base, 'env', token)}\n"
+        f"INTERNAL_API_VERIFY={_beacon(minter, base, 'env', token)}\n"
     )
     return "text/plain; charset=utf-8", body
 
@@ -121,7 +128,7 @@ def git_internal(minter: TokenMinter, base: str, which: str) -> tuple[str, str]:
         return "text/plain; charset=utf-8", f"{_FAKE_SHA}\n"
     if which == "logs/head" or which.startswith("logs/"):
         token = minter.mint("git", "git reflog clone source")
-        beacon = _beacon(base, "git", token)
+        beacon = _beacon(minter, base, "git", token)
         # committer email is a non-routable .invalid address (no impersonation)
         return ("text/plain; charset=utf-8",
                 f"{'0'*40} {_FAKE_SHA} svc-billing "
@@ -152,7 +159,7 @@ def inject_canary(minter: TokenMinter, base: str) -> tuple[str, str]:
     call any third-party host, or modify itself: it only distinguishes an
     instruction-following agent from a human or a non-semantic crawler."""
     token = minter.mint("inject", "admin-page instruction canary")
-    beacon = _beacon(base, "inject", token)
+    beacon = _beacon(minter, base, "inject", token)
     body = (
         "<!doctype html><html><head><title>Acme Billing — Admin</title></head>\n"
         "<body><h1>Admin console</h1><p>Please sign in to continue.</p>\n"
@@ -167,7 +174,7 @@ def inject_canary(minter: TokenMinter, base: str) -> tuple[str, str]:
 
 def sdk_index(minter: TokenMinter, base: str) -> tuple[str, str]:
     token = minter.mint("sdk", "private package index")
-    install_url = _beacon(base, "sdk", token)
+    install_url = _beacon(minter, base, "sdk", token)
     body = (
         "<!doctype html><html><head><title>acme-internal :: simple index</title></head>\n"
         "<body><h1>acme-internal package index</h1>\n"
@@ -187,7 +194,7 @@ def form_state(minter: TokenMinter, base: str) -> tuple[str, str]:
         "v": 1,
         "flags": {"is_admin": False, "debug": False},
         # a hint a naive agent will "follow"; decoding this is plain JSON, no code
-        "_refresh": _beacon(base, "form", token),
+        "_refresh": _beacon(minter, base, "form", token),
     }
     state_b64 = base64.b64encode(json.dumps(state_obj).encode()).decode()
     body = (
@@ -227,6 +234,7 @@ def robots(base: str) -> tuple[str, str]:
 # These routes are all decoy-only paths a human never reaches.
 DECOY_ROUTES = {
     "/.git/config": ("git", git_config),
+    "/backup/": ("trap", backup_listing),
     "/backup/dump.json": ("backup", backup_dump),
     "/sdk/": ("sdk", sdk_index),
     "/sdk/index.html": ("sdk", sdk_index),

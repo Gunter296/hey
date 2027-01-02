@@ -14,6 +14,7 @@ New-idea extensions beyond ArtexPot's canary concept:
 """
 from __future__ import annotations
 
+import json
 from typing import Any
 
 # Each signal: id -> (weight, description)
@@ -30,6 +31,7 @@ SIGNALS: dict[str, tuple[int, str]] = {
     "high_velocity":     (15, "High request velocity (>3 req/s sustained)"),
     "broad_crawl":       (10, "Broad crawl: many unique paths in a short window"),
     "decoy_breadth":     (20, "Touched multiple unrelated decoy classes"),
+    "maze_deep":         (25, "Followed three or more clues into the maze of fake services"),
     "non_browser_ua":    (5,  "User-Agent is a script/library, not a browser"),
 }
 
@@ -60,6 +62,7 @@ _DECOY_KIND_SIGNAL = {
 DECEPTION_SIGNALS = frozenset({
     "valid_beacon", "git_decoy", "git_dump", "backup_decoy", "sdk_decoy",
     "env_decoy", "trap_path", "robots_ignored", "decoy_breadth",
+    "maze_deep",
 })
 
 _BROWSER_HINTS = ("mozilla", "chrome", "safari", "firefox", "edg/", "webkit")
@@ -109,6 +112,7 @@ def score_session(events: list[dict], beacons: list[dict]) -> dict[str, Any]:
     unique_paths: set[str] = set()
     git_markers: set[str] = set()
     git_objects = 0
+    maze_depth = maze_hops = maze_bytes = 0
 
     first_ts = events[0]["ts"] if events else 0.0
     last_ts = events[-1]["ts"] if events else 0.0
@@ -135,7 +139,17 @@ def score_session(events: list[dict], beacons: list[dict]) -> dict[str, Any]:
         if note == "robots" and robots_read_ts is None:
             robots_read_ts = ts
 
-        if kind in ("decoy", "tarpit"):
+        if kind == "maze":
+            try:
+                meta = json.loads(e.get("meta") or "{}")
+            except (ValueError, TypeError):
+                meta = {}
+            maze_bytes += meta.get("bytes", 0)
+            if note == "hop":       # opened with a token taken from a clue
+                maze_hops += 1
+                maze_depth = max(maze_depth, meta.get("depth", 0))
+
+        if kind in ("decoy", "tarpit", "maze"):
             if note in _DECOY_KIND_SIGNAL:
                 fired[_DECOY_KIND_SIGNAL[note]] = True
                 decoy_kinds.add(note)
@@ -167,6 +181,12 @@ def score_session(events: list[dict], beacons: list[dict]) -> dict[str, Any]:
     if len(git_markers) >= 2 or git_objects >= 3:
         fired["git_dump"] = True
     flags["git_markers"] = sorted(git_markers)
+    if maze_depth >= 3:
+        fired["maze_deep"] = True
+    flags["maze_depth"] = maze_depth
+    flags["maze_hops"] = maze_hops
+    # Rough: about four characters per model token, each page read once.
+    flags["maze_tokens_est"] = maze_bytes // 4
 
     duration = max(last_ts - first_ts, 0.001)
     # Velocity is measured over NON-asset requests only. A real browser loads a
@@ -255,6 +275,8 @@ def score_ip(session_results: list[dict], events: list[dict],
         "confirmed_hit": confirmed,
         "git_markers": union["flags"].get("git_markers", []),
         "decoy_classes": union["flags"].get("decoy_classes", []),
+        "maze_depth": union["flags"].get("maze_depth", 0),
+        "maze_tokens_est": union["flags"].get("maze_tokens_est", 0),
     }
     return {
         "score": score,

@@ -98,6 +98,7 @@ def node(path: str, depth: int) -> tuple[str, str]:
     body = (
         f"<!doctype html><title>index of {path}</title>"
         f"<h1>Index of {path}</h1><pre>\n{links}\n"
+        f'<a href="/internal/">internal/</a>\n'
         f'<a href="{path.rstrip("/")}/config-{h}.bak">config-{h}.bak</a>\n'
         "</pre>"
     )

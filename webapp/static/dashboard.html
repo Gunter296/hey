@@ -35,7 +35,7 @@ tr.sess:hover td{background:#1b2043}
 .tl li{display:flex;gap:10px;padding:5px 0;border-bottom:1px dashed var(--line);font-size:13px}
 .tl .k{flex:0 0 68px;color:var(--muted);text-transform:uppercase;font-size:11px;padding-top:2px}
 .tl .p{font-family:ui-monospace,Menlo,Consolas,monospace;word-break:break-all}
-.k-decoy{color:var(--high)}.k-beacon{color:var(--critical)}.k-tarpit{color:var(--medium)}.k-real{color:var(--muted)}.k-asset{color:#5b669a}
+.k-decoy{color:var(--high)}.k-beacon{color:var(--critical)}.k-tarpit,.k-maze{color:var(--medium)}.k-real{color:var(--muted)}.k-asset{color:#5b669a}
 .empty{color:var(--muted);padding:12px 0}
 .pulse{width:8px;height:8px;border-radius:50%;background:#45d483;display:inline-block;margin-left:6px}
 </style>
@@ -115,7 +115,7 @@ async function showDetail(id,quiet){
   const be=d.beacons.filter(b=>b.valid).map(b=>`<li><span class="k k-beacon">token</span><span class="p">${esc(b.kind)} · ${esc((b.token||"").slice(0,24))}…</span></li>`).join("");
   document.getElementById("detail").innerHTML=`
     <p>${badge(det.level)} <b>score ${Number(det.score)||0}/100</b> · <span class="mono">${esc(id)}</span></p>
-    <p class="mono">velocity ${esc(det.flags.velocity_rps)} req/s · ${esc(det.flags.unique_paths)} unique paths · classes: ${esc((det.flags.decoy_classes||[]).join(", ")||"—")}</p>
+    <p class="mono">velocity ${esc(det.flags.velocity_rps)} req/s · ${esc(det.flags.unique_paths)} unique paths · maze depth ${esc(det.flags.maze_depth||0)} (~${esc(det.flags.maze_tokens_est||0)} tokens served) · classes: ${esc((det.flags.decoy_classes||[]).join(", ")||"—")}</p>
     <h3 style="font-size:13px;color:var(--muted);text-transform:uppercase">Why</h3>${reasons}
     ${be?`<h3 style="font-size:13px;color:var(--muted);text-transform:uppercase">Honeytoken hits</h3><ul class="tl">${be}</ul>`:""}
     <h3 style="font-size:13px;color:var(--muted);text-transform:uppercase">Timeline</h3>

@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS events (
     path       TEXT,
     query      TEXT,
     status     INTEGER,
-    kind       TEXT,            -- real | decoy | beacon | tarpit | asset
+    kind       TEXT,            -- real | decoy | beacon | tarpit | asset | maze
     note       TEXT,
     meta       TEXT
 );
@@ -41,6 +41,9 @@ CREATE TABLE IF NOT EXISTS beacons (
     ua         TEXT,
     meta       TEXT
 );
+
+CREATE INDEX IF NOT EXISTS ix_beacons_session ON beacons(session_id);
+CREATE INDEX IF NOT EXISTS ix_events_ip ON events(ip);
 
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
@@ -212,6 +215,12 @@ class Store:
                 "SELECT * FROM events WHERE session_id=? ORDER BY ts ASC", (session_id,)
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def has_valid_beacon(self, session_id: str) -> bool:
+        with self._lock:
+            return self._db.execute(
+                "SELECT 1 FROM beacons WHERE session_id=? AND valid=1 LIMIT 1",
+                (session_id,)).fetchone() is not None
 
     def beacons_for(self, session_id: str) -> list[dict]:
         with self._lock:

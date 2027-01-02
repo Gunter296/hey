@@ -141,6 +141,7 @@ python3 hardening/agent_selfcheck.py     # audit an agent container's posture (r
 | Signal | Weight | What it catches |
 |---|---:|---|
 | Acted on decoy content (valid honeytoken) | 60 | The decisive tell: it followed bait a human never sees |
+| Followed ≥3 clues into the maze | 25 | Only possible by reading a page and using its token |
 | **git-dumper pattern** (≥2 distinct `.git` internals, or ≥3 objects) | 35 | Repo recovery that never follows the remote — alerts with no beacon |
 | Fetched exposed `.git/` internals | 25 | Any `/.git/*` (HEAD, index, refs, logs, objects, config) — git-dumper behaviour |
 | Visited a decoy-only path | 25 | Paths never linked from the real UI |
@@ -172,6 +173,16 @@ is still attributed (cross-IP join).
 Beyond detection, AgentTrap wastes and poisons the attacker **on infrastructure
 we own** — it never runs code on, exfiltrates from, or damages the attacker:
 
+- **Maze of working clues** (`agenttrap/maze.py`) — `/internal/` is a directory of
+  fake services. Each one holds an address and an access token that really open
+  the next, in plain text, base64, or split over two documents, with side
+  branches. Every hop is an HMAC-checked beacon, so following it is proof of
+  intent; guessed ids and tokens open nothing. A valid honeytoken also answers
+  with a first clue instead of `ok`. Pages are computed, not stored, and the
+  console shows depth and a rough count of model tokens served. The idea comes
+  from [Trapman](https://github.com/colombo-77/trapman); the code is our own.
+  Set `AT_SECRET` to keep tokens and the maze valid across restarts. An exported
+  blocklist applied at your firewall also ends the visitor's stay in the maze.
 - **Bounded git/object tarpit** — `/.git/objects/*` is an endless, inert tree
   that drains a dumper's request budget (bounded delay and body size).
 - **Poisoned inert loot** — `/.env` and the backup dump are padded with many
@@ -183,7 +194,7 @@ we own** — it never runs code on, exfiltrates from, or damages the attacker:
   exfiltrate, delete, call a third party, or self-modify.
 - **Quarantine (containment, our side only)** — on a *confirmed honeytoken hit*
   the source IP is isolated: it stops seeing the real site and gets a wholly
-  synthetic tarpit environment instead. An allowlist (`AT_ALLOW_IPS`) is never
+  synthetic environment (tarpit, decoys and maze) instead. An allowlist (`AT_ALLOW_IPS`) is never
   quarantined and entries expire (`AT_BLOCK_TTL`), so a shared/NAT address is
   not banned for good.
 - **Blocklist export** — the same event appends the IP to `AT_BLOCKLIST_FILE`

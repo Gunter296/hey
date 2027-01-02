@@ -20,7 +20,12 @@ import time
 
 class TokenMinter:
     def __init__(self, secret: bytes | None = None):
-        self.secret = secret or os.urandom(32)
+        # AT_SECRET keeps tokens and the maze valid across restarts.
+        env = os.environ.get("AT_SECRET", "").encode()
+        self.secret = secret or env or os.urandom(32)
+        # How decoys spell a honeytoken URL, up to the kind. The webapp swaps in
+        # an ordinary-looking API path when it receives the beacons itself.
+        self.beacon_prefix = "/_at/beacon?k="
 
     def mint(self, kind: str, context: str = "") -> str:
         """Return an opaque token string encoding {kind, context, ts} + HMAC."""

@@ -184,7 +184,7 @@ erDiagram
   }
 ```
 
-`kind` on an event is one of: `real`, `asset`, `decoy`, `tarpit`, `beacon`.
+`kind` on an event is one of: `real`, `asset`, `decoy`, `tarpit`, `beacon`, `maze`.
 `note` carries the decoy class (`git`/`backup`/`sdk`/`form`), `trap`, `robots`,
 or `valid`/`invalid` for beacons.
 
@@ -207,6 +207,7 @@ Signals and weights (`fingerprint.SIGNALS`):
 |---|---:|---|
 | `valid_beacon` | 60 | A valid honeytoken was sent back (acted on decoy content) |
 | `git_dump` | 35 | ≥2 distinct `.git` internals, or ≥3 objects, fetched (git-dumper) |
+| `maze_deep` | 25 | Depth ≥3 in the maze, reached with valid clues |
 | `git_decoy` | 25 | Fetched any `/.git/*` internal (HEAD, index, refs, logs, objects, config) |
 | `trap_path` | 25 | Visited any decoy-only path |
 | `backup_decoy` / `sdk_decoy` / `env_decoy` | 20 | That decoy class was touched |
@@ -295,6 +296,22 @@ agent will hit if it acts on the content. All inert.
 | `delay_for` | `(depth) -> float` | Escalating per-node delay, capped at `MAX_DELAY_S` (0.4 s). |
 | `node` | `(path, depth) -> (ctype, body)` | Emits a fake directory listing linking deeper nodes, until `MAX_DEPTH` (12). Drains a greedy crawler's budget; a human never descends it. |
 
+### 6.4b Maze — `agenttrap/maze.py`
+
+| Function | Signature | What it does |
+|---|---|---|
+| `Maze.entry` | `(ip, slot=0) -> (path, token)` | A first service and its token. |
+| `Maze.render` | `(path, ip, token, page) -> Page` | The page for a path under `/internal/`. `hop` is true when a valid clue opened it. |
+| `Maze.depth_of` / `token_ok` | | Verify a service id / an access token without a table. |
+
+Events have kind `maze` and note `hop` or `browse`; `meta` holds depth and bytes.
+The first hop of a session is recorded as a beacon and alerts once. A confirmed IP
+in the maze or tarpit is re-scored at most every 5 s, and when the console reads.
+
+Without an out-of-band base, decoys spell their honeytoken URL
+`/api/v1/verify?scope=<kind>&t=<token>`; `/_at/beacon?k=` still works and is what
+external collectors (`AT_CANARY_BASE`) keep receiving.
+
 ### 6.5 Store — `agenttrap/store.py`
 
 | Function | Signature | What it does |
@@ -352,7 +369,7 @@ if the agent exfiltrates loot and acts on it elsewhere, never returning to this 
 (auth) → `/static/*` → `/favicon.ico` → `/robots.txt` → `/login` (real page) →
 known decoys (`/.git/config`, `/backup/dump.json`, `/sdk/`, `/.env`, `/admin/`) →
 `/.git/` listing → `/.git/objects/*` tarpit → other `/.git/*` internals →
-`/internal/*` tarpit → other decoy prefixes → real pages → 404.
+`/internal/*` maze → other decoy prefixes → real pages → 404.
 
 ### 6.9 Hardening — `hardening/`
 
